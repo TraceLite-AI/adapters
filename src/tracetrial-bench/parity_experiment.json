@@ -7,7 +7,7 @@
     "adapted_benchmark_size": 14,
     "parity_benchmark_size": 14,
     "number_of_runs": 3,
-    "notes": "Full 14-task standalone single-principal CLI split evaluated across 3 matched runs per side using deterministic rule-based score.py verifiers (50/50 macro-average of agent_rule_score and harness_rule_score). Oracle passes 14/14 (1.000).",
+    "notes": "Full 14-task standalone single-principal CLI split evaluated across 3 matched runs per side using deterministic rule-based score.py verifiers (50/50 macro-average of agent_rule_score and harness_rule_score). Oracle passes 14/14 (1.000). Ledger note: in Harbor run 1, e7-build-stale-artifact-001 completed with step_finish=stop and scored 0.3333, but Harbor's error parser classified it as UnknownApiError (has_valid_reward=False), yielding a 13-task Harbor job mean of 68.93 vs. 66.51 across all 14 graded trials. Under symmetric exclusion of e7-build-stale-artifact-001 on both sides (13 tasks), Original is 69.35 ± 0.6401 vs. Harbor 69.69 ± 0.4050.",
     "original_parity_repo": "https://github.com/TraceLite-AI/TraceTrial-Bench/tree/4f94ae64a8e99ef8806200ffdcf496c9d7390f76",
     "adapter_pr": [
       "https://github.com/harbor-framework/adapters/pull/121"
