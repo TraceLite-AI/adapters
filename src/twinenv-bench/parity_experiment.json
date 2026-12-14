@@ -1,0 +1,73 @@
+[
+  {
+    "adapter_name": "twinenv-bench",
+    "agent": "twinenv-parity-agent@1.0.0",
+    "model": "deepseek/deepseek-v4.1-flash",
+    "date": "2026-12-14",
+    "adapted_benchmark_size": 186,
+    "parity_benchmark_size": 62,
+    "number_of_runs": 3,
+    "notes": "Matched 3-run parity on the deterministic --split parity subset (31 mechanisms x 1 task x 2 paired cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, all 4 runtime profiles, and both exposure regimes). Identical agent loop (TwinEnvParityAgent vs upstream run.py/envbench.py/suite_runner.py/host_runner.py), identical upstream model (DeepSeek-V4.1-Flash-1017 via zgc.apihy.com), identical pinned source commit (3f164fc), Harbor 0.26.0. Zero exceptions across all 186 Harbor trials (0/186) and zero invalids across all 186 Original trials (0/186). Oracle passes 62/62 (1.000, 0 exceptions) on the parity split and 186/186 (1.000, 0 exceptions) on the full split. Run-score ranges overlap on all three metrics (All-Cells, Target, Base).",
+    "original_parity_repo": "https://github.com/TraceLite-AI/TwinEnv-Bench/tree/3f164fc",
+    "adapter_pr": [
+      "https://github.com/harbor-framework/adapters/pull/158"
+    ],
+    "dataset_pr": [
+      "https://github.com/harbor-framework/harbor-datasets/pull/350"
+    ],
+    "parity_pr": [
+      "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/360",
+      "https://huggingface.co/datasets/TraceLite-AI/twinenv-bench-harbor-parity"
+    ],
+    "metrics": [
+      {
+        "benchmark_name": "twinenv-bench",
+        "metric": "all_cells_pass_at_1",
+        "original": "82.26 ± 0.9312",
+        "harbor": "79.03 ± 1.8624",
+        "original_runs": [
+          80.6452,
+          82.2581,
+          83.871
+        ],
+        "harbor_runs": [
+          79.0323,
+          75.8065,
+          82.2581
+        ]
+      },
+      {
+        "benchmark_name": "twinenv-bench",
+        "metric": "target_pass_at_1",
+        "original": "64.52 ± 1.8624",
+        "harbor": "60.22 ± 2.8449",
+        "original_runs": [
+          61.2903,
+          64.5161,
+          67.7419
+        ],
+        "harbor_runs": [
+          61.2903,
+          54.8387,
+          64.5161
+        ]
+      },
+      {
+        "benchmark_name": "twinenv-bench",
+        "metric": "base_pass_at_1",
+        "original": "100.00 ± 0.0000",
+        "harbor": "97.85 ± 1.0753",
+        "original_runs": [
+          100.0,
+          100.0,
+          100.0
+        ],
+        "harbor_runs": [
+          96.7742,
+          96.7742,
+          100.0
+        ]
+      }
+    ]
+  }
+]

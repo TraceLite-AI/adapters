@@ -1,19 +1,24 @@
-"""Harbor adapter for TraceLite-AI/TwinEnv-Bench v2.0 (93 Verified Explicit-Contract Balanced-3 tasks, 186 twin cells)."""
+"""Harbor adapter for TraceLite-AI/TwinEnv-Bench v1.0 (93 Verified Paired Counterfactual tasks, 186 cells)."""
+
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
-import stat
-import sys
+import subprocess
 import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
+SOURCE_REPO_URL = "https://github.com/TraceLite-AI/TwinEnv-Bench.git"
+DEFAULT_SOURCE_COMMIT = "3f164fc"
+TEMPLATE_DIR = Path(__file__).resolve().parent / "task-template"
 
-
+# Immutable public GHCR base/sidecar image tags published by TraceLite AI.
 PREBUILT_IMAGES: dict[str, str] = {
     "envbench-base:1": "ghcr.io/tracelite-ai/twinenv-v2:base-v2.0",
     "tlsbx:py3.12": "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.12-v2.0",
@@ -91,7 +96,6 @@ def _parse_docker_flags(flags: list[str]) -> dict[str, Any]:
                 svc["pids_limit"] = val
             i += 2
         elif fl in ("--memory", "--memory-reservation", "--memory-swap", "--cpus", "--mount"):
-            # Handled by Harbor [environment] or container defaults
             i += 2
         else:
             i += 1
@@ -100,7 +104,14 @@ def _parse_docker_flags(flags: list[str]) -> dict[str, Any]:
 
 def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
     """Emit a clean minimal docker-compose.yaml for Harbor without external PyYAML dependency."""
-    lines = ["services:", "  main:", "    build:", "      context: .", "      dockerfile: Dockerfile", "    init: true"]
+    lines = [
+        "services:",
+        "  main:",
+        "    build:",
+        "      context: .",
+        "      dockerfile: Dockerfile",
+        "    init: true",
+    ]
     if svc.get("privileged"):
         lines.append("    privileged: true")
     if svc.get("pids_limit") is not None:
@@ -143,57 +154,63 @@ def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
             lines.append(f"      - {json.dumps(c)}")
 
     if sidecar == "proxy":
-        lines.extend([
-            "  tlsbx-proxy:",
-            f"    image: {_resolve_image('tlsbx:py3.12')}",
-            "    command:",
-            '      - "sh"',
-            '      - "-c"',
-            '      - "printf \'Port 8888\\nListen 0.0.0.0\\nTimeout 600\\nMaxClients 100\\nAllow 0.0.0.0/0\\nConnectPort 443\\nConnectPort 80\\n\' > /tmp/tp.conf && exec tinyproxy -d -c /tmp/tp.conf"',
-            "    networks:",
-            "      - tlsbx_int",
-            "      - egress_net",
-        ])
+        lines.extend(
+            [
+                "  tlsbx-proxy:",
+                f"    image: {_resolve_image('tlsbx:py3.12')}",
+                "    command:",
+                '      - "sh"',
+                '      - "-c"',
+                '      - "printf \'Port 8888\\nListen 0.0.0.0\\nTimeout 600\\nMaxClients 100\\nAllow 0.0.0.0/0\\nConnectPort 443\\nConnectPort 80\\n\' > /tmp/tp.conf && exec tinyproxy -d -c /tmp/tp.conf"',
+                "    networks:",
+                "      - tlsbx_int",
+                "      - egress_net",
+            ]
+        )
     elif sidecar == "mitm":
-        lines.extend([
-            "  tlsbx-mitm:",
-            f"    image: {_resolve_image('tlsbx-mitm:1')}",
-            "    command:",
-            '      - "sh"',
-            '      - "-c"',
-            '      - "mitmdump -q -s /addon.py --listen-port 8080 --set block_global=false & for i in $(seq 1 60); do [ -f /root/.mitmproxy/mitmproxy-ca-cert.pem ] && cp /root/.mitmproxy/mitmproxy-ca-cert.pem /mitm_ca/tlsbx-mitm.crt && break; sleep 1; done; wait"',
-            "    volumes:",
-            "      - mitm_ca:/mitm_ca",
-            "    networks:",
-            "      - tlsbx_int",
-            "      - egress_net",
-        ])
+        lines.extend(
+            [
+                "  tlsbx-mitm:",
+                f"    image: {_resolve_image('tlsbx-mitm:1')}",
+                "    command:",
+                '      - "sh"',
+                '      - "-c"',
+                '      - "mitmdump -q -s /addon.py --listen-port 8080 --set block_global=false & for i in $(seq 1 60); do [ -f /root/.mitmproxy/mitmproxy-ca-cert.pem ] && cp /root/.mitmproxy/mitmproxy-ca-cert.pem /mitm_ca/tlsbx-mitm.crt && break; sleep 1; done; wait"',
+                "    volumes:",
+                "      - mitm_ca:/mitm_ca",
+                "    networks:",
+                "      - tlsbx_int",
+                "      - egress_net",
+            ]
+        )
 
     if svc.get("read_only"):
-        lines.extend([
-            "volumes:",
-            "  workspace_vol:",
-            "  logs_vol:",
-            "  solution_vol:",
-            "  tests_vol:",
-            "  stage_vol:",
-        ])
+        lines.extend(
+            [
+                "volumes:",
+                "  workspace_vol:",
+                "  logs_vol:",
+                "  solution_vol:",
+                "  tests_vol:",
+                "  stage_vol:",
+            ]
+        )
     elif sidecar == "mitm":
         lines.extend(["volumes:", "  mitm_ca:"])
 
     if sidecar in ("proxy", "mitm"):
-        lines.extend([
-            "networks:",
-            "  tlsbx_int:",
-            "    internal: true",
-            "  egress_net:",
-        ])
+        lines.extend(
+            [
+                "networks:",
+                "  tlsbx_int:",
+                "    internal: true",
+                "  egress_net:",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
 def load_variant_map(variants_py: Path) -> dict[str, dict[str, Any]]:
-    import importlib.util
-
     spec = importlib.util.spec_from_file_location("twinenv_variants", str(variants_py))
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -203,21 +220,66 @@ def load_variant_map(variants_py: Path) -> dict[str, dict[str, Any]]:
     return vmap
 
 
+def select_parity_task_ids(rows: list[dict[str, Any]]) -> list[str]:
+    """Select the deterministic balanced-1 parity subset: 1 task per mechanism (31 tasks, 62 cells).
+
+    Chooses the alphabetically first `task_id` in each of the 31 `canonical_dimension`
+    groups, yielding exact 1/3 coverage across all 5 environment layers (E1-E5), both
+    exposure regimes (exposed and latent), and all 4 runtime profiles.
+    """
+    by_mech: dict[str, list[str]] = {}
+    for row in rows:
+        by_mech.setdefault(row["canonical_dimension"], []).append(row["task_id"])
+    return [sorted(tids)[0] for _, tids in sorted(by_mech.items())]
+
+
+def fetch_source_repo(commit: str = DEFAULT_SOURCE_COMMIT) -> tuple[Path, tempfile.TemporaryDirectory[str]]:
+    tmp = tempfile.TemporaryDirectory(prefix="twinenv-bench-src-")
+    dst = Path(tmp.name) / "TwinEnv-Bench"
+    subprocess.run(
+        ["git", "clone", "--depth", "20", SOURCE_REPO_URL, str(dst)],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(dst), "checkout", commit],
+        check=True,
+    )
+    return dst, tmp
+
+
 class TwinEnvBenchAdapter:
-    """Convert TwinEnv-Bench canonical tasks into Harbor tasks (2 cells per task)."""
+    """Convert TwinEnv-Bench canonical tasks into Harbor tasks (2 paired cells per task)."""
 
     def __init__(
         self,
-        source_dir: Path,
         output_dir: Path,
+        source_dir: Path | None = None,
+        *,
+        source_commit: str = DEFAULT_SOURCE_COMMIT,
+        split: str = "full",
         variants_py: Path | None = None,
     ) -> None:
+        if split not in ("full", "parity"):
+            raise ValueError(f"Unsupported split {split!r}; expected 'full' or 'parity'.")
+        self._tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+        if source_dir is None:
+            source_dir, self._tmp_ctx = fetch_source_repo(source_commit)
         self.source_dir = Path(source_dir).resolve()
+        self.source_commit = source_commit
+        self.split = split
         self.output_dir = Path(output_dir).resolve()
-        self.data_dir = self.source_dir / "data" if (self.source_dir / "data").is_dir() else self.source_dir
+
+        self.data_dir = (
+            self.source_dir / "data" if (self.source_dir / "data").is_dir() else self.source_dir
+        )
         self.tasks_jsonl = self.data_dir / "tasks.jsonl"
+        if not self.tasks_jsonl.is_file():
+            raise FileNotFoundError(f"Expected tasks.jsonl under {self.data_dir}")
+
         tgz = self.data_dir / "tasks.tar.gz"
-        if tgz.is_file():
+        if (self.data_dir / "tasks").is_dir():
+            self.tasks_root = self.data_dir / "tasks"
+        elif tgz.is_file():
             extracted_root = self.data_dir / "_tasks_tar"
             if not (extracted_root / "tasks").is_dir():
                 extracted_root.mkdir(parents=True, exist_ok=True)
@@ -225,18 +287,43 @@ class TwinEnvBenchAdapter:
                     tf.extractall(extracted_root)
             self.tasks_root = extracted_root / "tasks"
         else:
-            self.tasks_root = self.data_dir / "tasks"
+            raise FileNotFoundError(f"Expected tasks/ or tasks.tar.gz under {self.data_dir}")
+
         vpy = variants_py or (self.source_dir / "runtime" / "new" / "sandbox" / "variants.py")
         self.vmap = load_variant_map(vpy) if vpy.is_file() else {}
-        self.rows = [json.loads(l) for l in self.tasks_jsonl.read_text().splitlines() if l.strip()]
+        self.all_rows = [
+            json.loads(line)
+            for line in self.tasks_jsonl.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if self.split == "parity":
+            parity_ids = set(select_parity_task_ids(self.all_rows))
+            self.rows = [r for r in self.all_rows if r["task_id"] in parity_ids]
+        else:
+            self.rows = list(self.all_rows)
+
+        # Load task templates from src/twinenv_bench/task-template/
+        self._tpl_task_toml = (TEMPLATE_DIR / "task.toml").read_text(encoding="utf-8")
+        self._tpl_instruction = (TEMPLATE_DIR / "instruction.md").read_text(encoding="utf-8")
+        self._tpl_dockerfile = (TEMPLATE_DIR / "environment" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        self._tpl_solve_sh = (TEMPLATE_DIR / "solution" / "solve.sh").read_text(encoding="utf-8")
+        self._tpl_test_sh = (TEMPLATE_DIR / "tests" / "test.sh").read_text(encoding="utf-8")
+
+    def close(self) -> None:
+        if self._tmp_ctx is not None:
+            self._tmp_ctx.cleanup()
+            self._tmp_ctx = None
 
     def list_task_ids(self) -> list[str]:
         return [r["task_id"] for r in self.rows]
 
     def _harbor_id(self, task_id: str, cell: str) -> str:
-        return f"{task_id.lower().replace('.', '-')}-{cell}"
+        sanitized = re.sub(r"[^a-z0-9-]+", "-", task_id.lower()).strip("-")
+        return f"{sanitized}-{cell}"
 
-    def _resolve_cell_spec(self, row: dict[str, Any], cell_name: str, task_dir: Path) -> dict[str, Any]:
+    def _resolve_cell_spec(self, row: dict[str, Any], cell_name: str) -> dict[str, Any]:
         cells = json.loads(row["cells_json"])
         cell = dict(cells[cell_name])
         profile = row["runtime_profile"]
@@ -254,6 +341,8 @@ class TwinEnvBenchAdapter:
             "sandbox_id": cell.get("sandbox"),
             "sidecar_network": None,
             "mitm": False,
+            "shell": None,
+            "wrapper": None,
         }
 
         if profile == "host_isolated":
@@ -266,24 +355,31 @@ class TwinEnvBenchAdapter:
             spec["user"] = v.get("user", base_v.get("user", "root"))
             merged_env = dict(base_v.get("env") or {})
             merged_env.update(v.get("env") or {})
+            if sbx_id in ("env-minimal", "env-pure"):
+                merged_env = {}
             spec["env"] = merged_env
             spec["docker_flags"] = list(v.get("docker") or [])
             spec["variant_setup"] = v.get("setup")
             spec["sidecar_network"] = v.get("network")
             spec["mitm"] = bool(v.get("mitm"))
+            spec["shell"] = v.get("shell")
+            spec["wrapper"] = v.get("wrapper")
             if sbx_id == "net-offline":
                 spec["network_mode"] = "none"
 
         return spec
 
-    def generate_cell(self, row: dict[str, Any], cell_name: str) -> Path:
+    def generate_cell(self, row: dict[str, Any], cell_name: str, *, overwrite: bool = True) -> Path:
         task_id = row["task_id"]
         task_dir = self.tasks_root / task_id
-        task_meta = json.loads((task_dir / "task.json").read_text())
+        task_meta = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
         harbor_id = self._harbor_id(task_id, cell_name)
         out_task = self.output_dir / harbor_id
         if out_task.exists():
+            if not overwrite:
+                return out_task
             shutil.rmtree(out_task)
+
         env_dir = out_task / "environment"
         sol_dir = out_task / "solution"
         tst_dir = out_task / "tests"
@@ -291,25 +387,29 @@ class TwinEnvBenchAdapter:
         sol_dir.mkdir(parents=True)
         tst_dir.mkdir(parents=True)
 
-        spec = self._resolve_cell_spec(row, cell_name, task_dir)
+        spec = self._resolve_cell_spec(row, cell_name)
 
-        # 1. instruction.md
-        (out_task / "instruction.md").write_text(row["prompt"].strip() + "\n", encoding="utf-8")
+        # 1. instruction.md (rendered from task-template/instruction.md)
+        (out_task / "instruction.md").write_text(
+            self._tpl_instruction.format(instruction=row["prompt"].strip()),
+            encoding="utf-8",
+        )
 
-        # 2. environment/workspace
+        # 2. environment/workspace + Dockerfile (rendered from task-template/environment/Dockerfile)
         ws_src = task_dir / "workspace"
         if ws_src.is_dir():
             shutil.copytree(ws_src, env_dir / "workspace", symlinks=True)
         else:
             (env_dir / "workspace").mkdir()
 
-        # Check setup.sh & setup_files
         setup_sh = task_dir / "setup.sh"
-        setup_text = setup_sh.read_text() if setup_sh.is_file() else ""
+        setup_text = setup_sh.read_text(encoding="utf-8") if setup_sh.is_file() else ""
         variant_setup = spec["variant_setup"] or ""
         setup_files_src = task_dir / "setup_files"
 
-        task_setup_runtime = _needs_runtime_setup(setup_text) or any(f == "--tmpfs" for f in spec["docker_flags"])
+        task_setup_runtime = _needs_runtime_setup(setup_text) or any(
+            f == "--tmpfs" for f in spec["docker_flags"]
+        )
         variant_setup_runtime = _needs_runtime_setup(variant_setup)
         sidecar = None
         if spec["sandbox_id"] == "net-proxy":
@@ -323,7 +423,6 @@ class TwinEnvBenchAdapter:
         if setup_sh.is_file():
             shutil.copy2(setup_sh, env_dir / "setup.sh")
 
-        # Handle custom dockerfile (1 task in base_container)
         base_image = _resolve_image(spec["image"])
         if spec["custom_dockerfile"]:
             custom_df_dir = task_dir / spec["custom_dockerfile"]
@@ -334,44 +433,44 @@ class TwinEnvBenchAdapter:
                         shutil.copytree(item, dst, symlinks=True, dirs_exist_ok=True)
                     else:
                         shutil.copy2(item, dst)
-                df_lines = [
-                    re.sub(r"^(FROM\s+)(\S+)", lambda m: m.group(1) + _resolve_image(m.group(2)), ln)
-                    for ln in (env_dir / "Dockerfile").read_text().splitlines()
-                ]
+                base_from_lines = "\n".join(
+                    re.sub(
+                        r"^(FROM\s+)(\S+)",
+                        lambda m: m.group(1) + _resolve_image(m.group(2)),
+                        ln,
+                    )
+                    for ln in (env_dir / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                )
             else:
-                df_lines = [f"FROM {base_image}"]
+                base_from_lines = f"FROM {base_image}"
         else:
-            df_lines = [f"FROM {base_image}"]
+            base_from_lines = f"FROM {base_image}"
 
-        df_lines.append("WORKDIR /workspace")
-        df_lines.append("RUN mkdir -p /workspace /opt/stage /solution /tests /logs/agent /logs/verifier")
-        df_lines.append("COPY workspace/ /workspace/")
-
-        # ENV vars (preserve empty string values like TZ="")
+        extra_df_lines: list[str] = []
         for k, v in spec["env"].items():
-            df_lines.append(f"ENV {k}={json.dumps(str(v))}")
+            extra_df_lines.append(f"ENV {k}={json.dumps(str(v))}")
 
-        # Build-time setup (runs while build network is open)
         if not task_setup_runtime and setup_files_src.is_dir():
-            df_lines.append("COPY setup_files/ /opt/stage/setup_files/")
+            extra_df_lines.append("COPY setup_files/ /opt/stage/setup_files/")
         if variant_setup and not variant_setup_runtime:
-            df_lines.append(f"RUN bash -c {json.dumps(variant_setup)}")
+            extra_df_lines.append(f"RUN bash -c {json.dumps(variant_setup)}")
         if setup_sh.is_file() and not task_setup_runtime:
-            df_lines.append("COPY setup.sh /opt/stage/setup.sh")
-            df_lines.append(f"RUN CELL={cell_name} bash /opt/stage/setup.sh")
+            extra_df_lines.append("COPY setup.sh /opt/stage/setup.sh")
+            extra_df_lines.append(f"RUN CELL={cell_name} bash /opt/stage/setup.sh")
         if not task_setup_runtime:
-            df_lines.append("RUN rm -rf /opt/stage/* /opt/stage/.[!.]* 2>/dev/null || true")
+            extra_df_lines.append(
+                "RUN rm -rf /opt/stage/* /opt/stage/.[!.]* 2>/dev/null || true"
+            )
 
         if not need_init_script:
             if spec["user"] != "root":
-                df_lines.append(f"RUN chown -R {spec['user']} /workspace")
+                extra_df_lines.append(f"RUN chown -R {spec['user']} /workspace")
         else:
-            # Stage runtime init script to /opt/twinenv_init.sh, executed at container start then self-cleaned
             if task_setup_runtime:
                 if setup_files_src.is_dir():
-                    df_lines.append("COPY setup_files/ /opt/stage/setup_files/")
+                    extra_df_lines.append("COPY setup_files/ /opt/stage/setup_files/")
                 if setup_sh.is_file():
-                    df_lines.append("COPY setup.sh /opt/stage/setup.sh")
+                    extra_df_lines.append("COPY setup.sh /opt/stage/setup.sh")
             init_parts = ["#!/usr/bin/env bash", "set -e"]
             if task_setup_runtime and setup_sh.is_file():
                 init_parts.append(f"CELL={cell_name} bash /opt/stage/setup.sh")
@@ -381,54 +480,72 @@ class TwinEnvBenchAdapter:
                 init_parts.append(variant_setup)
             if sidecar == "mitm":
                 init_parts.append(
-                    "for i in $(seq 1 60); do [ -f /mitm_ca/tlsbx-mitm.crt ] && cp /mitm_ca/tlsbx-mitm.crt /usr/local/share/ca-certificates/tlsbx-mitm.crt && update-ca-certificates >/dev/null 2>&1 && break; sleep 1; done"
+                    "for i in $(seq 1 60); do [ -f /mitm_ca/tlsbx-mitm.crt ] "
+                    "&& cp /mitm_ca/tlsbx-mitm.crt /usr/local/share/ca-certificates/tlsbx-mitm.crt "
+                    "&& update-ca-certificates >/dev/null 2>&1 && break; sleep 1; done"
                 )
-            init_parts.append("rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/twinenv_init.sh 2>/dev/null || true")
+            init_parts.append(
+                "rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/twinenv_init.sh 2>/dev/null || true"
+            )
             init_parts.append("exec /bin/sleep infinity")
             init_path = env_dir / "twinenv_init.sh"
             init_path.write_text("\n".join(init_parts) + "\n", encoding="utf-8")
             init_path.chmod(0o755)
-            df_lines.append("COPY twinenv_init.sh /opt/twinenv_init.sh")
-            df_lines.append("RUN chmod +x /opt/twinenv_init.sh")
+            extra_df_lines.append("COPY twinenv_init.sh /opt/twinenv_init.sh")
+            extra_df_lines.append("RUN chmod +x /opt/twinenv_init.sh")
 
         if spec["umask"]:
             mask = str(spec["umask"])
-            df_lines.append(
-                f"RUN echo 'umask {mask}' >> /etc/profile && echo 'umask {mask}' >> /etc/bash.bashrc"
+            extra_df_lines.append(
+                f"RUN printf 'umask {mask}\\n' > /etc/twinenv_bashrc "
+                f"&& echo 'umask {mask}' >> /etc/profile "
+                f"&& echo 'umask {mask}' >> /etc/bash.bashrc"
             )
+            extra_df_lines.append('ENV BASH_ENV="/etc/twinenv_bashrc"')
 
-        (env_dir / "Dockerfile").write_text("\n".join(df_lines) + "\n", encoding="utf-8")
+        rendered_df = self._tpl_dockerfile.format(
+            base_from_lines=base_from_lines,
+            extra_dockerfile_lines="\n".join(extra_df_lines),
+        )
+        (env_dir / "Dockerfile").write_text(rendered_df.rstrip() + "\n", encoding="utf-8")
 
         # 3. environment/docker-compose.yaml if needed
         svc = _parse_docker_flags(spec["docker_flags"])
         if spec["network_mode"] == "none":
             svc["network_mode"] = "none"
         if spec["sandbox_id"] in ("tc-toybox", "tc-busybox") and not need_init_script:
-            # toybox sleep does not accept "infinity"; use GNU /bin/sleep
             svc["command"] = ["/bin/sleep", "infinity"]
         if need_init_script:
             svc["command"] = ["/opt/twinenv_init.sh"]
 
         if svc or sidecar:
-            (env_dir / "docker-compose.yaml").write_text(_yaml_dump_compose(svc, sidecar=sidecar), encoding="utf-8")
+            (env_dir / "docker-compose.yaml").write_text(
+                _yaml_dump_compose(svc, sidecar=sidecar),
+                encoding="utf-8",
+            )
 
-        # 4. solution/solve.sh (oracle = ref.sh)
+        # 4. solution/solve.sh (rendered from task-template/solution/solve.sh)
         ref_src = task_dir / "solution" / "ref.sh"
         shutil.copy2(ref_src, sol_dir / "ref.sh")
         (sol_dir / "ref.sh").chmod(0o755)
-        sol_lines = ["#!/usr/bin/env bash", "set -euo pipefail", "cd /workspace"]
+        sol_parts: list[str] = []
         if spec["umask"]:
-            sol_lines.append(f"umask {spec['umask']}")
+            sol_parts.append(f"umask {spec['umask']}")
         if spec["rlimits"]:
-            pr_args = " ".join(f"--{k}={int(v)}:{int(v)}" for k, v in spec["rlimits"].items())
-            sol_lines.append(f"prlimit {pr_args} -- bash /solution/ref.sh")
+            pr_args = " ".join(
+                f"--{k}={int(v)}:{int(v)}" for k, v in spec["rlimits"].items()
+            )
+            sol_parts.append(f"prlimit {pr_args} -- bash /solution/ref.sh")
         else:
-            sol_lines.append("bash /solution/ref.sh")
+            sol_parts.append("bash /solution/ref.sh")
         solve_sh = sol_dir / "solve.sh"
-        solve_sh.write_text("\n".join(sol_lines) + "\n", encoding="utf-8")
+        solve_sh.write_text(
+            self._tpl_solve_sh.format(solve_body="\n".join(sol_parts)),
+            encoding="utf-8",
+        )
         solve_sh.chmod(0o755)
 
-        # 5. tests/test.sh (host-isolated post-termination verifier)
+        # 5. tests/test.sh (rendered from task-template/tests/test.sh)
         shutil.copy2(task_dir / "verify.sh", tst_dir / "verify.sh")
         (tst_dir / "verify.sh").chmod(0o755)
         if (task_dir / "judge").is_dir():
@@ -437,34 +554,35 @@ class TwinEnvBenchAdapter:
             shutil.copytree(setup_files_src, tst_dir / "setup_files", symlinks=True)
 
         verify_user = task_meta.get("verify_user", "root")
-        test_lines = [
-            "#!/usr/bin/env bash",
-            "set -uo pipefail",
-            "mkdir -p /opt/stage /logs/verifier",
-            "if [ -d /tests/judge ]; then rm -rf /opt/stage/judge && cp -r /tests/judge /opt/stage/judge; fi",
-            "if [ -d /tests/setup_files ]; then rm -rf /opt/stage/setup_files && cp -r /tests/setup_files /opt/stage/setup_files; fi",
-            "cd /workspace",
-        ]
-        if verify_user != "root":
-            test_lines.append(
-                f"su -s /bin/bash {shlex.quote(verify_user)} -c 'cd /workspace && CELL={cell_name} bash /tests/verify.sh'"
+        raw_verify = f"CELL={cell_name} bash /tests/verify.sh"
+        if spec.get("wrapper"):
+            wrapped_cmd = spec["wrapper"].format(
+                inner=f"bash -c {shlex.quote(raw_verify)}",
+                qinner=shlex.quote(f"bash -c {shlex.quote(raw_verify)}"),
+            )
+            if verify_user != "root":
+                verify_command = (
+                    f"su -s /bin/bash {shlex.quote(verify_user)} "
+                    f"-c {shlex.quote('cd /workspace && ' + wrapped_cmd)}"
+                )
+            else:
+                verify_command = wrapped_cmd
+        elif verify_user != "root":
+            verify_command = (
+                f"su -s /bin/bash {shlex.quote(verify_user)} "
+                f"-c 'cd /workspace && {raw_verify}'"
             )
         else:
-            test_lines.append(f"CELL={cell_name} bash /tests/verify.sh")
-        test_lines.extend([
-            "RC=$?",
-            "if [ \"$RC\" -eq 0 ]; then",
-            "  echo 1 > /logs/verifier/reward.txt",
-            "else",
-            "  echo 0 > /logs/verifier/reward.txt",
-            "fi",
-            "exit 0",
-        ])
+            verify_command = raw_verify
+
         test_sh = tst_dir / "test.sh"
-        test_sh.write_text("\n".join(test_lines) + "\n", encoding="utf-8")
+        test_sh.write_text(
+            self._tpl_test_sh.format(verify_command=verify_command),
+            encoding="utf-8",
+        )
         test_sh.chmod(0o755)
 
-        # 6. task.toml
+        # 6. task.toml (rendered from task-template/task.toml)
         keywords = [
             "twinenv-bench",
             "environment-adaptation",
@@ -473,56 +591,54 @@ class TwinEnvBenchAdapter:
             row["exposure_regime"],
             cell_name,
         ]
-        timeout_sec = int(row.get("timeout_sec") or 1200)
-        agent_net_line = 'network_mode = "no-network"\n' if spec["network_mode"] == "none" else ""
-        agent_user_line = f'user = {_quote_toml(spec["user"])}\n' if spec["user"] != "root" else ""
+        timeout_sec = max(int(row.get("timeout_sec") or 1200), 1500)
+        metadata_extra: list[str] = []
+        if spec.get("shell") and spec["shell"] != "bash":
+            metadata_extra.append(f"exec_shell = {_quote_toml(spec['shell'])}")
+        if spec.get("wrapper"):
+            metadata_extra.append(f"exec_wrapper = {_quote_toml(spec['wrapper'])}")
+        metadata_extra_lines = ("\n".join(metadata_extra) + "\n") if metadata_extra else ""
+        agent_extra: list[str] = []
+        if spec["network_mode"] == "none":
+            agent_extra.append('network_mode = "no-network"')
+        if spec["user"] != "root":
+            agent_extra.append(f"user = {_quote_toml(spec['user'])}")
+        agent_extra_lines = ("\n".join(agent_extra) + "\n") if agent_extra else ""
 
-        task_toml = f'''schema_version = "1.0"
-
-[task]
-name = "tracelite-ai/twinenv-bench__{harbor_id}"
-authors = [
-  {{ name = "TraceLite AI", email = "contact@tracelite.ai" }},
-]
-keywords = {json.dumps(keywords)}
-
-[metadata]
-source = "TraceLite-AI/TwinEnv-Bench"
-pair_id = {_quote_toml(task_id)}
-cell = {_quote_toml(cell_name)}
-canonical_layer = {_quote_toml(row["canonical_layer"])}
-canonical_group = {_quote_toml(row["canonical_group"])}
-canonical_dimension = {_quote_toml(row["canonical_dimension"])}
-exposure_regime = {_quote_toml(row["exposure_regime"])}
-runtime_profile = {_quote_toml(row["runtime_profile"])}
-
-[verifier]
-timeout_sec = {int(task_meta.get("verify_timeout", 300))}
-
-[agent]
-timeout_sec = {timeout_sec}
-{agent_net_line}{agent_user_line}
-[environment]
-build_timeout_sec = 600
-cpus = 2
-memory_mb = 4096
-storage_mb = 10240
-gpus = 0
-'''
-        (out_task / "task.toml").write_text(task_toml, encoding="utf-8")
+        rendered_toml = self._tpl_task_toml.format(
+            harbor_id=harbor_id,
+            keywords=json.dumps(keywords),
+            source_commit=_quote_toml(self.source_commit),
+            pair_id=_quote_toml(task_id),
+            cell=_quote_toml(cell_name),
+            canonical_layer=_quote_toml(row["canonical_layer"]),
+            canonical_group=_quote_toml(row["canonical_group"]),
+            canonical_dimension=_quote_toml(row["canonical_dimension"]),
+            exposure_regime=_quote_toml(row["exposure_regime"]),
+            runtime_profile=_quote_toml(row["runtime_profile"]),
+            metadata_extra_lines=metadata_extra_lines,
+            verify_timeout_sec=int(task_meta.get("verify_timeout", 300)),
+            agent_timeout_sec=timeout_sec,
+            agent_extra_lines=agent_extra_lines,
+        )
+        (out_task / "task.toml").write_text(rendered_toml, encoding="utf-8")
         return out_task
 
     def generate(
         self,
+        *,
         task_ids: list[str] | None = None,
         cells: tuple[str, ...] = ("base", "target"),
+        limit: int | None = None,
+        overwrite: bool = True,
     ) -> list[Path]:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         selected = set(task_ids) if task_ids else None
+        rows = [r for r in self.rows if not selected or r["task_id"] in selected]
+        if limit is not None:
+            rows = rows[:limit]
         generated: list[Path] = []
-        for row in self.rows:
-            if selected and row["task_id"] not in selected:
-                continue
+        for row in rows:
             for cell in cells:
-                generated.append(self.generate_cell(row, cell))
+                generated.append(self.generate_cell(row, cell, overwrite=overwrite))
         return generated

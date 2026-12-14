@@ -10,23 +10,30 @@
         "size": 186,
         "harness": "agent",
         "supported_agents": [
-          "terminus-2",
-          "codex",
-          "claude-code",
-          "opencode",
-          "openhands"
+          "twinenv-parity-agent@1.0.0"
         ],
         "adaptable": true,
-        "notes": "TwinEnv-Bench v2.0 (Open-93 Verified): 93 Explicit-Contract Balanced-3 counterfactual OS environment adaptation tasks (31 mechanisms x 3 tasks) x 2 paired cells = 186 Harbor tasks, backed by prebuilt public GHCR images (ghcr.io/tracelite-ai/twinenv-v2:*). Canonical primary metric: End-to-End Target Pass@1 (P0, all 93 tasks, refusals = 0; 1:1 aligned with Harbor mean reward)."
+        "notes": "TwinEnv-Bench v1.0 (Open-93 Verified): 93 Explicit-Contract Balanced-3 counterfactual OS environment adaptation tasks (31 mechanisms x 3 tasks) x 2 paired base/target cells = 186 Harbor tasks, backed by anonymous public GHCR images (ghcr.io/tracelite-ai/twinenv-v2:*)."
       }
     ],
     "harbor_adapter": [
       {
         "split": "full",
         "adapted_benchmark_size": 186,
-        "parity_benchmark_size": 186,
-        "parity_sampling_rate": 1.0,
-        "registry_benchmark_size": 186
+        "parity_benchmark_size": 62,
+        "parity_sampling_rate": 0.3333,
+        "registry_benchmark_size": 186,
+        "added_agents": [
+          "twinenv-parity-agent@1.0.0"
+        ],
+        "parity_matching_agents": [
+          "twinenv-parity-agent@1.0.0+deepseek-v4.1-flash"
+        ],
+        "parity_unmatching_agents": [
+          "None"
+        ],
+        "parity_costs": "$10",
+        "notes": "Matched 3-run parity on deterministic --split parity subset (31 mechanisms x 1 task x 2 cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, 4 profiles, and both exposure regimes; 0/186 Harbor exceptions, 0/186 Original invalids). All-Cells: 82.26 ± 0.9312 vs 79.03 ± 1.8624; Target: 64.52 ± 1.8624 vs 60.22 ± 2.8449; Base: 100.00 ± 0.0000 vs 97.85 ± 1.0753 (overlapping ranges on all 3 metrics). Full 186/186 Oracle (1.000) and external standard-agent generalization (terminus-2 across 3 model families + codex@0.172.0) also verified."
       }
     ]
   }

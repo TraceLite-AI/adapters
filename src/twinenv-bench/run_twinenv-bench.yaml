@@ -1,0 +1,28 @@
+datasets:
+  - path: datasets/twinenv-bench
+
+# Default: oracle agent for verification
+agents:
+  - name: oracle
+
+# Uncomment to run with the matched TwinEnv original-loop parity agent:
+# agents:
+#   - import_path: twinenv_bench.agent:TwinEnvParityAgent
+#     model_name: deepseek/deepseek-v4.1-flash
+
+# Uncomment to run with standard Harbor agents:
+# agents:
+#   - name: terminus-2
+#     model_name: openai/gpt-6.1-sol
+#
+# agents:
+#   - name: codex
+#     model_name: openai/gpt-6.1-sol
+
+environment:
+  type: docker
+  delete: true
+
+orchestrator:
+  type: local
+  n_concurrent_trials: 4

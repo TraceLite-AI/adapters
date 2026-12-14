@@ -1,0 +1,32 @@
+schema_version = "1.0"
+
+[task]
+name = "tracelite-ai/twinenv-bench__{harbor_id}"
+authors = [
+  {{ name = "TraceLite AI", email = "contact@tracelite.ai" }},
+]
+keywords = {keywords}
+
+[metadata]
+source = "TraceLite-AI/TwinEnv-Bench"
+source_commit = {source_commit}
+pair_id = {pair_id}
+cell = {cell}
+canonical_layer = {canonical_layer}
+canonical_group = {canonical_group}
+canonical_dimension = {canonical_dimension}
+exposure_regime = {exposure_regime}
+runtime_profile = {runtime_profile}
+{metadata_extra_lines}
+[verifier]
+timeout_sec = {verify_timeout_sec}
+
+[agent]
+timeout_sec = {agent_timeout_sec}
+{agent_extra_lines}
+[environment]
+build_timeout_sec = 600
+cpus = 2
+memory_mb = 4096
+storage_mb = 10240
+gpus = 0
