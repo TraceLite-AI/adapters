@@ -10,10 +10,10 @@
         "size": 186,
         "harness": "agent",
         "supported_agents": [
-          "twinenv-parity-agent@1.0.0"
+          "twinenv-parity-agent@1.1.0"
         ],
         "adaptable": true,
-        "notes": "TwinEnv-Bench v1.0 (Open-93 Verified): 93 Explicit-Contract Balanced-3 counterfactual OS environment adaptation tasks (31 mechanisms x 3 tasks) x 2 paired base/target cells = 186 Harbor tasks, backed by anonymous public GHCR images (ghcr.io/tracelite-ai/twinenv-v2:*)."
+        "notes": "TwinEnv-Bench v1.0 (Open-93 Verified): 93 Explicit-Contract Balanced-3 counterfactual OS environment adaptation tasks (31 mechanisms x 3 tasks) x 2 paired base/target cells = 186 Harbor tasks, backed by digest-pinned anonymous public GHCR images (ghcr.io/tracelite-ai/twinenv-v2:*@sha256:...)."
       }
     ],
     "harbor_adapter": [
@@ -24,16 +24,16 @@
         "parity_sampling_rate": 0.3333,
         "registry_benchmark_size": 186,
         "added_agents": [
-          "twinenv-parity-agent@1.0.0"
+          "twinenv-parity-agent@1.1.0"
         ],
         "parity_matching_agents": [
-          "twinenv-parity-agent@1.0.0+deepseek-v4.1-flash"
+          "twinenv-parity-agent@1.1.0+deepseek-v4.1-flash"
         ],
         "parity_unmatching_agents": [
           "None"
         ],
         "parity_costs": "$10",
-        "notes": "Matched 3-run parity on deterministic --split parity subset (31 mechanisms x 1 task x 2 cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, 4 profiles, and both exposure regimes; 0/186 Harbor exceptions, 0/186 Original invalids). All-Cells: 82.26 ± 0.9312 vs 79.03 ± 1.8624; Target: 64.52 ± 1.8624 vs 60.22 ± 2.8449; Base: 100.00 ± 0.0000 vs 97.85 ± 1.0753 (overlapping ranges on all 3 metrics). Full 186/186 Oracle (1.000) and external standard-agent generalization (terminus-2 across 3 model families + codex@0.172.0) also verified."
+        "notes": "Matched 3-run parity on deterministic --split parity subset (31 mechanisms x 1 task x 2 cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, all 4 profiles including exact supplement/agent_loop.py parity on host_isolated, and both exposure regimes; 0/186 Original invalids, 185/186 zero-exception Harbor trials with full verify_out included). All-Cells: 82.26 ± 0.9312 vs 81.18 ± 0.5376; Target: 64.52 ± 1.8624 vs 65.59 ± 2.1505; Base: 100.00 ± 0.0000 vs 96.77 ± 1.8624 (overlapping ranges on all 3 metrics; exact pooled target match on base_container 20/30 and host_isolated 9/15). Full 186/186 Oracle (1.000), updated 62/62 parity Oracle (1.000), 39/39 variant_sandbox /opt/probe removal + 25/25 variants.py check verification, and external standard-agent generalization (terminus-2 across 3 model families + codex@0.172.0) verified."
       }
     ]
   }

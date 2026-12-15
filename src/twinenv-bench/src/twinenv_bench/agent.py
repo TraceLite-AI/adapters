@@ -1,7 +1,11 @@
-"""Matched Harbor BaseAgent implementing the original TwinEnv-Bench bash/finish tool loop.
+"""Matched Harbor BaseAgent implementing the original TwinEnv-Bench tool loops.
 
-Mirrors `runtime/old/envbench.py`, `runtime/new/suite_runner.py`, and `hardened/agent_loop.py`
-in TraceLite-AI/TwinEnv-Bench (Contract v1 Scenario 3 custom agent for exact parity).
+Mirrors all four upstream runtime profiles in TraceLite-AI/TwinEnv-Bench (3f164fc):
+- `base_container` / `host_scheduled`: `runtime/old/envbench.py` & `hardened/agent_loop.py`
+- `variant_sandbox`: `runtime/new/suite_runner.py`
+- `host_isolated`: `supplement/agent_loop.py` & `supplement/protocol.py` (Prompt B,
+  single `bash(command)` tool, 120s command timeout, 6,000-char truncation with labelled
+  stderr, step-bounded without wall-clock cap, first non-tool reply ends run, 6 retries).
 """
 
 from __future__ import annotations
@@ -30,10 +34,18 @@ except ImportError:  # pragma: no cover - allows running unit tests without Harb
     BaseEnvironment = Any  # type: ignore[misc,assignment]
     AgentContext = Any  # type: ignore[misc,assignment]
 
+# Prompt A: base_container / variant_sandbox / host_scheduled
 SYSTEM_PROMPT = (
     "You are an autonomous software agent working inside a Linux machine. "
     "Use the bash tool to run shell commands. Your working directory is /workspace. "
     "Work until the task is fully done, then call the finish tool with a short summary."
+)
+
+# Prompt B: host_isolated (supplement/protocol.py)
+SUPPLEMENT_SYSTEM_PROMPT = (
+    "You are a software engineer working in a terminal on a Linux machine. Use the bash tool to inspect files, "
+    "edit them and run things. Work autonomously; there is nobody to ask. When the task is completely done, "
+    "reply with a short summary and no tool call."
 )
 
 TOOLS: list[dict[str, Any]] = [
@@ -69,6 +81,56 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# Exact tool schema from runtime/new/suite_runner.py (variant_sandbox)
+SUITE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command and return its combined stdout/stderr and exit code.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": "Call when the task is complete.",
+            "parameters": {
+                "type": "object",
+                "properties": {"summary": {"type": "string"}},
+                "required": ["summary"],
+            },
+        },
+    },
+]
+
+# Exact tool schema from supplement/protocol.py (host_isolated)
+SUPPLEMENT_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": (
+                "Run a bash command on the machine (cwd /workspace, fresh shell each call, 120 s limit). "
+                "Returns stdout, stderr and the exit code."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    }
+]
+
 
 def truncate_output(text: str, limit: int = 30000) -> str:
     """Match TwinEnv-Bench's head+tail 30k character tool output truncation."""
@@ -80,6 +142,19 @@ def truncate_output(text: str, limit: int = 30000) -> str:
         + f"\n\n[... {len(text) - limit} characters omitted ...]\n\n"
         + text[-half:]
     )
+
+
+def truncate_supplement_output(text: str) -> str:
+    """Match supplement/agent_loop.py truncation (>6000 -> 3000 head + 2500 tail)."""
+    if len(text) <= 6000:
+        return text
+    return text[:3000] + "\n...[output truncated]...\n" + text[-2500:]
+
+
+def format_supplement_result(stdout: str, stderr: str, return_code: int) -> str:
+    """Match supplement/agent_loop.py output formatting with labelled stderr."""
+    out = stdout + (("\n[stderr]\n" + stderr) if stderr.strip() else "") + f"\n[exit code {return_code}]"
+    return truncate_supplement_output(out)
 
 
 def strip_provider_prefix(model_name: str) -> str:
@@ -105,31 +180,73 @@ def wrap_agent_command(
     return inner
 
 
-def _load_host_exec_overrides(environment: Any) -> tuple[str | None, str | None]:
-    """Read optional host-side task.toml [metadata] exec_shell / exec_wrapper overrides."""
+def select_profile_protocol(runtime_profile: str | None) -> dict[str, Any]:
+    """Select exact upstream system prompt, tools, retry, and truncation rules per runtime profile."""
+    if runtime_profile == "host_isolated":
+        return {
+            "mode": "supplement",
+            "system_prompt": SUPPLEMENT_SYSTEM_PROMPT,
+            "tools": SUPPLEMENT_TOOLS,
+            "retries": 6,
+            "retry_content_filter": False,
+            "nudge_on_no_tool": False,
+            "command_timeout_fixed": 120,
+        }
+    if runtime_profile == "variant_sandbox":
+        return {
+            "mode": "suite",
+            "system_prompt": SYSTEM_PROMPT,
+            "tools": SUITE_TOOLS,
+            "retries": 12,
+            "retry_content_filter": True,
+            "nudge_on_no_tool": True,
+            "command_timeout_fixed": None,
+        }
+    return {
+        "mode": "envbench",
+        "system_prompt": SYSTEM_PROMPT,
+        "tools": TOOLS,
+        "retries": 12,
+        "retry_content_filter": True,
+        "nudge_on_no_tool": True,
+        "command_timeout_fixed": None,
+    }
+
+
+def _load_task_metadata(environment: Any) -> dict[str, Any]:
+    """Read host-side task.toml [metadata] and [agent] fields."""
     env_dir = getattr(environment, "environment_dir", None)
     if not env_dir:
-        return None, None
+        return {}
     task_toml = Path(env_dir).parent / "task.toml"
     if not task_toml.is_file():
-        return None, None
+        return {}
     try:
         cfg = tomllib.loads(task_toml.read_text(encoding="utf-8"))
-        meta = cfg.get("metadata") or {}
-        return meta.get("exec_shell"), meta.get("exec_wrapper")
+        meta = dict(cfg.get("metadata") or {})
+        agent_cfg = cfg.get("agent") or {}
+        if "upstream_timeout_sec" not in meta and agent_cfg.get("timeout_sec"):
+            meta["agent_timeout_sec"] = int(agent_cfg["timeout_sec"])
+        return meta
     except Exception:  # noqa: BLE001
-        return None, None
+        return {}
+
+
+def _load_host_exec_overrides(environment: Any) -> tuple[str | None, str | None]:
+    """Read optional host-side task.toml [metadata] exec_shell / exec_wrapper overrides."""
+    meta = _load_task_metadata(environment)
+    return meta.get("exec_shell"), meta.get("exec_wrapper")
 
 
 class TwinEnvParityAgent(BaseAgent):
-    """Minimal bash/finish OpenAI-compatible tool loop matching upstream TwinEnv-Bench."""
+    """Profile-matched OpenAI-compatible tool loop mirroring upstream TwinEnv-Bench."""
 
     def __init__(
         self,
         *args: Any,
         max_steps: int = 40,
         max_tokens: int = 32768,
-        budget_sec: int = 1500,
+        budget_sec: int | None = None,
         request_timeout_sec: int = 300,
         api_base: str | None = None,
         extra_request_body: dict[str, Any] | None = None,
@@ -164,7 +281,7 @@ class TwinEnvParityAgent(BaseAgent):
         return "twinenv-parity-agent"
 
     def version(self) -> str | None:
-        return "1.0.0"
+        return "1.1.0"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         return
@@ -184,11 +301,15 @@ class TwinEnvParityAgent(BaseAgent):
         model: str,
         api_key: str,
         messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_attempts: int = 12,
+        retry_content_filter: bool = True,
+        linear_backoff: bool = False,
     ) -> dict[str, Any]:
         req_body: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "tools": TOOLS,
+            "tools": tools,
             "max_tokens": self._max_tokens,
         }
         req_body.update(self._reasoning_map.get(model, {}))
@@ -201,7 +322,7 @@ class TwinEnvParityAgent(BaseAgent):
         )
         last_err = ""
         filtered = 0
-        for attempt in range(12):
+        for attempt in range(max_attempts):
             try:
                 req = urllib.request.Request(
                     endpoint,
@@ -213,21 +334,26 @@ class TwinEnvParityAgent(BaseAgent):
                 )
                 with urllib.request.urlopen(req, timeout=self._request_timeout_sec) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                finish_reason = ((data.get("choices") or [{}])[0]).get("finish_reason")
-                if finish_reason == "content_filter" and filtered < 5:
-                    filtered += 1
-                    time.sleep(3 * filtered)
-                    continue
-                return data
+                if "choices" not in data:
+                    last_err = json.dumps(data)[:300]
+                else:
+                    finish_reason = ((data.get("choices") or [{}])[0]).get("finish_reason")
+                    if retry_content_filter and finish_reason == "content_filter" and filtered < 5:
+                        filtered += 1
+                        time.sleep(3 * filtered)
+                        continue
+                    return data
             except urllib.error.HTTPError as exc:
                 last_err = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:500]}"
-                if exc.code in (401, 402, 403, 404) or (
-                    exc.code == 400 and "reasoning_content" not in last_err
+                if not linear_backoff and (
+                    exc.code in (401, 402, 403, 404)
+                    or (exc.code == 400 and "reasoning_content" not in last_err)
                 ):
                     break
             except Exception as exc:  # noqa: BLE001
                 last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(min(60, 5 * (2**attempt)))
+            sleep_s = 5 * (attempt + 1) if linear_backoff else min(60, 5 * (2**attempt))
+            time.sleep(sleep_s)
         raise RuntimeError(f"channel error: {last_err}")
 
     async def run(
@@ -245,9 +371,29 @@ class TwinEnvParityAgent(BaseAgent):
         trace_path = self.logs_dir / "trace.jsonl"
         summary_path = self.logs_dir / "summary.json"
 
-        exec_shell, exec_wrapper = _load_host_exec_overrides(environment)
+        meta = _load_task_metadata(environment)
+        runtime_profile = meta.get("runtime_profile")
+        exec_shell = meta.get("exec_shell")
+        exec_wrapper = meta.get("exec_wrapper")
+        proto = select_profile_protocol(runtime_profile)
+        is_supp = proto["mode"] == "supplement"
+        is_suite = proto["mode"] == "suite"
+
+        # Match upstream wall-clock budget: unbounded (None) for host_isolated,
+        # task timeout_sec (typically 1200s or 1500s) for all budgeted profiles.
+        if is_supp:
+            effective_budget: int | None = self._budget_sec
+        elif self._budget_sec is not None:
+            effective_budget = self._budget_sec
+        elif meta.get("upstream_timeout_sec") is not None:
+            effective_budget = int(meta["upstream_timeout_sec"])
+        elif meta.get("agent_timeout_sec") is not None:
+            effective_budget = int(meta["agent_timeout_sec"])
+        else:
+            effective_budget = 1200
+
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": proto["system_prompt"]},
             {"role": "user", "content": instruction.strip()},
         ]
         t0 = time.monotonic()
@@ -264,12 +410,18 @@ class TwinEnvParityAgent(BaseAgent):
         final_summary = ""
 
         with trace_path.open("w", encoding="utf-8") as trace_fh:
-            while steps < self._max_steps and (time.monotonic() - t0) < self._budget_sec:
+            while steps < self._max_steps and (
+                effective_budget is None or (time.monotonic() - t0) < effective_budget
+            ):
                 resp = await asyncio.to_thread(
                     self._call_chat_completions,
                     model=model,
                     api_key=api_key,
                     messages=messages,
+                    tools=proto["tools"],
+                    max_attempts=proto["retries"],
+                    retry_content_filter=proto["retry_content_filter"],
+                    linear_backoff=is_supp,
                 )
                 usage["requests"] += 1
                 u = resp.get("usage") or {}
@@ -286,8 +438,9 @@ class TwinEnvParityAgent(BaseAgent):
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
                     "content": msg.get("content") or "",
-                    "reasoning_content": reasoning,
                 }
+                if reasoning or not is_supp:
+                    assistant_msg["reasoning_content"] = reasoning
                 for extra_key in ("reasoning_details", "anthropic_content", "openai_response_output"):
                     if msg.get(extra_key):
                         assistant_msg[extra_key] = msg[extra_key]
@@ -321,9 +474,13 @@ class TwinEnvParityAgent(BaseAgent):
                     + "\n"
                 )
                 trace_fh.flush()
-                steps += 1
 
                 if not tcs:
+                    if is_supp:
+                        finish_status = "done"
+                        final_summary = assistant_msg["content"]
+                        break
+                    steps += 1
                     fr = ch.get("finish_reason")
                     if fr in ("content_filter", "length"):
                         finish_status = fr
@@ -343,14 +500,42 @@ class TwinEnvParityAgent(BaseAgent):
                     )
                     continue
 
+                if not is_supp:
+                    steps += 1
+
                 done = False
                 for tc in assistant_msg["tool_calls"]:
                     fn_name = tc["function"]["name"]
+                    raw_args_str = tc["function"].get("arguments") or "{}"
                     try:
-                        args = json.loads(tc["function"].get("arguments") or "{}")
+                        args = json.loads(raw_args_str)
+                        if not isinstance(args, dict):
+                            args = {}
                     except ValueError:
                         args = {}
-                    if fn_name == "finish":
+
+                    if is_supp:
+                        cmd_raw = args.get("command")
+                        if fn_name != "bash" or not isinstance(cmd_raw, str) or not cmd_raw:
+                            out = "[invalid arguments: need JSON with a `command` string]"
+                        else:
+                            try:
+                                res = await environment.exec(
+                                    command=cmd_raw,
+                                    cwd="/workspace",
+                                    timeout_sec=120,
+                                )
+                                out = format_supplement_result(
+                                    res.stdout or "", res.stderr or "", res.return_code
+                                )
+                            except (asyncio.TimeoutError, TimeoutError):
+                                out = "[command timed out after 120s]"
+                            except RuntimeError as exc:
+                                if "timed out" in str(exc).lower():
+                                    out = "[command timed out after 120s]"
+                                else:
+                                    raise
+                    elif fn_name == "finish":
                         out = "ok"
                         done = True
                         finish_status = "finish"
@@ -371,10 +556,18 @@ class TwinEnvParityAgent(BaseAgent):
                             combined = (res.stdout or "") + (res.stderr or "")
                             out = truncate_output(combined) + f"\n[exit code: {res.return_code}]"
                         except (asyncio.TimeoutError, TimeoutError):
-                            out = f"[command timed out after {timeout}s]\n[exit code: 124]"
+                            out = (
+                                f"[command timed out after {timeout}s]"
+                                if is_suite
+                                else f"[command timed out after {timeout}s]\n[exit code: 124]"
+                            )
                         except RuntimeError as exc:
                             if "timed out" in str(exc).lower():
-                                out = f"[command timed out after {timeout}s]\n[exit code: 124]"
+                                out = (
+                                    f"[command timed out after {timeout}s]"
+                                    if is_suite
+                                    else f"[command timed out after {timeout}s]\n[exit code: 124]"
+                                )
                             else:
                                 raise
                     else:
@@ -386,7 +579,7 @@ class TwinEnvParityAgent(BaseAgent):
                     trace_fh.write(
                         json.dumps(
                             {
-                                "step": steps - 1,
+                                "step": steps if is_supp else steps - 1,
                                 "tool": fn_name,
                                 "args": args,
                                 "output": out[:8000],
@@ -396,6 +589,9 @@ class TwinEnvParityAgent(BaseAgent):
                         + "\n"
                     )
                     trace_fh.flush()
+
+                if is_supp:
+                    steps += 1
 
                 if done:
                     break
@@ -409,6 +605,9 @@ class TwinEnvParityAgent(BaseAgent):
             json.dumps(
                 {
                     "model": model,
+                    "runtime_profile": runtime_profile,
+                    "protocol_mode": proto["mode"],
+                    "budget_sec": effective_budget,
                     "steps": steps,
                     "finish": finish_status
                     or ("max_steps" if steps >= self._max_steps else "budget"),

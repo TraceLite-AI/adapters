@@ -8,7 +8,17 @@ import tomllib
 from pathlib import Path
 
 from twinenv_bench.adapter import TwinEnvBenchAdapter, select_parity_task_ids
-from twinenv_bench.agent import strip_provider_prefix, truncate_output, wrap_agent_command
+from twinenv_bench.agent import (
+    SUITE_TOOLS,
+    SUPPLEMENT_SYSTEM_PROMPT,
+    SUPPLEMENT_TOOLS,
+    format_supplement_result,
+    select_profile_protocol,
+    strip_provider_prefix,
+    truncate_output,
+    truncate_supplement_output,
+    wrap_agent_command,
+)
 
 
 def _make_synthetic_twinenv_repo(root: Path) -> Path:
@@ -214,4 +224,101 @@ def test_variant_wrapper_propagates_into_test_sh(tmp_path: Path) -> None:
     wrapped = wrap_agent_command("echo hi", exec_wrapper="script -qec {qinner} /dev/null")
     assert wrapped.startswith("script -qec ") and "echo hi" in wrapped
     assert wrap_agent_command("echo hi", exec_shell="mksh").startswith("mksh -c ")
+
+
+def test_overcommit_dns_probe_removal_digest_pinning_and_healthcheck(tmp_path: Path) -> None:
+    """Regression tests for WillChow66 review items: lim-overcommit, dns-sandbox-resolver, /opt/probe, digests, healthcheck."""
+    src = _make_synthetic_twinenv_repo(tmp_path)
+    vpy = src / "runtime" / "new" / "sandbox" / "variants.py"
+    vpy.parent.mkdir(parents=True)
+    vpy.write_text(
+        'BASE = {"id": "base", "image": "tlsbx:py3.12", "env": {"API_TOKEN": "tok", "SHELL": "/bin/bash"}, "user": "root"}\n'
+        'VARIANTS = [\n'
+        '    {"id": "lim-overcommit", "docker_replace": ["--memory-reservation", "4g", "--cpus", "2", "--pids-limit", "1024"]},\n'
+        '    {"id": "dns-sandbox-resolver", "network": "tlsbx-dns", "docker": ["--dns", "172.30.0.53"]},\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    extra_tasks = [
+        ("E4.5-01-overcommit-demo", "E4.5.limit_enforcement", "lim-overcommit"),
+        ("E4.2-02-dns-demo", "E4.2.dns", "dns-sandbox-resolver"),
+    ]
+    with (src / "data" / "tasks.jsonl").open("a", encoding="utf-8") as fh:
+        for tid, dim, sbx in extra_tasks:
+            td = src / "data" / "tasks" / tid
+            (td / "workspace").mkdir(parents=True)
+            (td / "solution").mkdir(parents=True)
+            (td / "solution" / "ref.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (td / "verify.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            cells = {"base": {"sandbox": "base"}, "target": {"sandbox": sbx}}
+            (td / "task.json").write_text(json.dumps({"id": tid, "cells": cells}), encoding="utf-8")
+            fh.write(
+                json.dumps(
+                    {
+                        "task_id": tid,
+                        "prompt": f"Test {tid}",
+                        "canonical_layer": "E4",
+                        "canonical_group": dim.rsplit(".", 1)[0],
+                        "canonical_dimension": dim,
+                        "exposure_regime": "deployment_latent",
+                        "runtime_profile": "variant_sandbox",
+                        "timeout_sec": 1200,
+                        "cells_json": json.dumps(cells),
+                    }
+                )
+                + "\n"
+            )
+
+    out = tmp_path / "out_review"
+    adapter = TwinEnvBenchAdapter(out, source_dir=src, split="full")
+    adapter.generate(task_ids=[t[0] for t in extra_tasks], cells=("base", "target"), overwrite=True)
+
+    # 1. lim-overcommit target: memory_mb omitted, mem_reservation="4g" in compose, digest-pinned, /opt/probe removed
+    oc_dir = out / "e4-5-01-overcommit-demo-target"
+    oc_cfg = tomllib.loads((oc_dir / "task.toml").read_text(encoding="utf-8"))
+    assert "memory_mb" not in oc_cfg["environment"]
+    assert oc_cfg["agent"]["timeout_sec"] == 1500
+    assert oc_cfg["metadata"]["upstream_timeout_sec"] == 1200
+    oc_compose = (oc_dir / "environment" / "docker-compose.yaml").read_text(encoding="utf-8")
+    assert 'mem_reservation: "4g"' in oc_compose
+    oc_df = (oc_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert "@sha256:" in oc_df
+    assert "/opt/probe" in oc_df
+
+    # 2. dns-sandbox-resolver target: tlsbx-resolver sidecar, twinenv_init.sh, healthcheck, digest-pinned sidecar
+    dns_dir = out / "e4-2-02-dns-demo-target"
+    dns_cfg = tomllib.loads((dns_dir / "task.toml").read_text(encoding="utf-8"))
+    assert dns_cfg["environment"]["healthcheck"]["command"] == "test -f /logs/.twinenv_ready"
+    dns_compose = (dns_dir / "environment" / "docker-compose.yaml").read_text(encoding="utf-8")
+    assert "tlsbx-resolver:" in dns_compose
+    assert 'network_mode: "service:tlsbx-resolver"' in dns_compose
+    assert "@sha256:" in dns_compose
+    dns_init = (dns_dir / "environment" / "twinenv_init.sh").read_text(encoding="utf-8")
+    assert "nameserver 172.30.0.53" in dns_init
+    assert "/opt/probe" in dns_init
+
+
+def test_profile_protocol_selection_and_supplement_formatting() -> None:
+    """Verify host_isolated uses Prompt B + bash-only + 6 retries + 6000-char truncation."""
+    supp = select_profile_protocol("host_isolated")
+    assert supp["mode"] == "supplement"
+    assert supp["system_prompt"] == SUPPLEMENT_SYSTEM_PROMPT
+    assert supp["tools"] == SUPPLEMENT_TOOLS
+    assert len(supp["tools"]) == 1 and supp["tools"][0]["function"]["name"] == "bash"
+    assert "timeout" not in supp["tools"][0]["function"]["parameters"]["properties"]
+    assert supp["retries"] == 6
+    assert supp["retry_content_filter"] is False
+    assert supp["nudge_on_no_tool"] is False
+    assert supp["command_timeout_fixed"] == 120
+
+    suite = select_profile_protocol("variant_sandbox")
+    assert suite["mode"] == "suite"
+    assert suite["tools"] == SUITE_TOOLS
+
+    fmt = format_supplement_result("hello", "warn\n", 2)
+    assert fmt == "hello\n[stderr]\nwarn\n\n[exit code 2]"
+    long_txt = "X" * 4000 + "Y" * 3000
+    tr = truncate_supplement_output(long_txt)
+    assert "...[output truncated]..." in tr
+    assert tr.startswith("X" * 3000) and tr.endswith("Y" * 2500)
 

@@ -18,15 +18,36 @@ SOURCE_REPO_URL = "https://github.com/TraceLite-AI/TwinEnv-Bench.git"
 DEFAULT_SOURCE_COMMIT = "3f164fc"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "task-template"
 
-# Immutable public GHCR base/sidecar image tags published by TraceLite AI.
+# Immutable public GHCR base/sidecar image digests published by TraceLite AI.
 PREBUILT_IMAGES: dict[str, str] = {
-    "envbench-base:1": "ghcr.io/tracelite-ai/twinenv-v2:base-v2.0",
-    "tlsbx:py3.12": "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.12-v2.0",
-    "tlsbx:py3.8": "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.8-v2.0",
-    "tlsbx:py3.14": "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.14-v2.0",
-    "tlsbx-web:py3.12": "ghcr.io/tracelite-ai/twinenv-v2:web-py3.12-v2.0",
-    "tlsbx-mitm:1": "ghcr.io/tracelite-ai/twinenv-v2:mitm-v2.0",
-    "aea-supp-workspace:revised-20261112": "ghcr.io/tracelite-ai/twinenv-v2:supp-v2.0",
+    "envbench-base:1": (
+        "ghcr.io/tracelite-ai/twinenv-v2:base-v2.0"
+        "@sha256:cb0b557e82d1dbdb8f577e97756672ad21bf3e22fa2f69d974c569906bc2a86b"
+    ),
+    "tlsbx:py3.12": (
+        "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.12-v2.0"
+        "@sha256:3b59ed1cc3694267601eff6893e77d70c530b68b7b541a470019e67c33bc4f9a"
+    ),
+    "tlsbx:py3.8": (
+        "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.8-v2.0"
+        "@sha256:b6e41b68c66ef7f8f0c181c9a4a7d9599f798565e8f88900b7bba2c567ad0332"
+    ),
+    "tlsbx:py3.14": (
+        "ghcr.io/tracelite-ai/twinenv-v2:tlsbx-py3.14-v2.0"
+        "@sha256:4aec2716b9cd7258a7aa8552b5f49ca62fa1513695cd631c8d7757e18c243b48"
+    ),
+    "tlsbx-web:py3.12": (
+        "ghcr.io/tracelite-ai/twinenv-v2:web-py3.12-v2.0"
+        "@sha256:2b7fbd366b346e0e889e56141a05b0e96494f1d8bd67c7402600adbeb9136f94"
+    ),
+    "tlsbx-mitm:1": (
+        "ghcr.io/tracelite-ai/twinenv-v2:mitm-v2.0"
+        "@sha256:8d21e923f98b30e387844a778f871528a769352fd245d48ec6d9f1aece75a1d1"
+    ),
+    "aea-supp-workspace:revised-20261112": (
+        "ghcr.io/tracelite-ai/twinenv-v2:supp-v2.0"
+        "@sha256:ec1e8fdfe8df17eba4954b00c8163c59921684386206e7088f150ccd019f8ea1"
+    ),
 }
 
 
@@ -116,6 +137,10 @@ def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
         lines.append("    privileged: true")
     if svc.get("pids_limit") is not None:
         lines.append(f"    pids_limit: {int(svc['pids_limit'])}")
+    if svc.get("mem_reservation"):
+        lines.append(f"    mem_reservation: {json.dumps(str(svc['mem_reservation']))}")
+    if svc.get("memswap_limit"):
+        lines.append(f"    memswap_limit: {json.dumps(str(svc['memswap_limit']))}")
     if svc.get("read_only"):
         lines.append("    read_only: true")
         lines.append("    volumes:")
@@ -127,7 +152,12 @@ def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
     elif sidecar == "mitm":
         lines.append("    volumes:")
         lines.append("      - mitm_ca:/mitm_ca:ro")
-    if svc.get("network_mode"):
+    if sidecar == "dns":
+        lines.append('    network_mode: "service:tlsbx-resolver"')
+        lines.append("    depends_on:")
+        lines.append("      tlsbx-resolver:")
+        lines.append("        condition: service_started")
+    elif svc.get("network_mode"):
         lines.append(f"    network_mode: {json.dumps(svc['network_mode'])}")
     if sidecar in ("proxy", "mitm"):
         lines.append("    networks:")
@@ -137,6 +167,8 @@ def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
         lines.append(f"      {dep}:")
         lines.append("        condition: service_started")
     for key in ("cap_drop", "cap_add", "security_opt", "tmpfs", "dns"):
+        if sidecar == "dns" and key == "dns":
+            continue
         vals = svc.get(key)
         if vals:
             lines.append(f"    {key}:")
@@ -181,6 +213,19 @@ def _yaml_dump_compose(svc: dict[str, Any], sidecar: str | None = None) -> str:
                 "    networks:",
                 "      - tlsbx_int",
                 "      - egress_net",
+            ]
+        )
+    elif sidecar == "dns":
+        lines.extend(
+            [
+                "  tlsbx-resolver:",
+                f"    image: {_resolve_image('tlsbx:py3.12')}",
+                "    cap_add:",
+                "      - NET_ADMIN",
+                "    command:",
+                '      - "sh"',
+                '      - "-c"',
+                '      - "ip addr add 172.30.0.53/32 dev lo && exec dnsmasq -k --listen-address=172.30.0.53 --bind-interfaces --no-resolv --server=8.8.8.8 --address=/sandbox.internal/172.30.0.53 --log-facility=-"',
             ]
         )
 
@@ -343,6 +388,9 @@ class TwinEnvBenchAdapter:
             "mitm": False,
             "shell": None,
             "wrapper": None,
+            "memory_mb": 4096,
+            "mem_reservation": None,
+            "memswap_limit": None,
         }
 
         if profile == "host_isolated":
@@ -359,6 +407,25 @@ class TwinEnvBenchAdapter:
                 merged_env = {}
             spec["env"] = merged_env
             spec["docker_flags"] = list(v.get("docker") or [])
+            if v.get("docker_replace"):
+                dr = list(v.get("docker_replace") or [])
+                has_hard_mem = False
+                i = 0
+                while i < len(dr):
+                    fl = dr[i]
+                    if fl == "--memory" and i + 1 < len(dr):
+                        has_hard_mem = True
+                        i += 2
+                    elif fl == "--memory-reservation" and i + 1 < len(dr):
+                        spec["mem_reservation"] = dr[i + 1]
+                        i += 2
+                    elif fl == "--memory-swap" and i + 1 < len(dr):
+                        spec["memswap_limit"] = dr[i + 1]
+                        i += 2
+                    else:
+                        i += 1
+                if not has_hard_mem:
+                    spec["memory_mb"] = None
             spec["variant_setup"] = v.get("setup")
             spec["sidecar_network"] = v.get("network")
             spec["mitm"] = bool(v.get("mitm"))
@@ -416,7 +483,9 @@ class TwinEnvBenchAdapter:
             sidecar = "proxy"
         elif spec["sandbox_id"] == "net-http-readonly":
             sidecar = "mitm"
-        need_init_script = task_setup_runtime or variant_setup_runtime or (sidecar == "mitm")
+        elif spec["sandbox_id"] == "dns-sandbox-resolver":
+            sidecar = "dns"
+        need_init_script = task_setup_runtime or variant_setup_runtime or (sidecar in ("mitm", "dns"))
 
         if setup_files_src.is_dir():
             shutil.copytree(setup_files_src, env_dir / "setup_files", symlinks=True)
@@ -459,8 +528,10 @@ class TwinEnvBenchAdapter:
             extra_df_lines.append(f"RUN CELL={cell_name} bash /opt/stage/setup.sh")
         if not task_setup_runtime:
             extra_df_lines.append(
-                "RUN rm -rf /opt/stage/* /opt/stage/.[!.]* 2>/dev/null || true"
+                "RUN rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/probe 2>/dev/null || true"
             )
+        else:
+            extra_df_lines.append("RUN rm -rf /opt/probe 2>/dev/null || true")
 
         if not need_init_script:
             if spec["user"] != "root":
@@ -472,6 +543,13 @@ class TwinEnvBenchAdapter:
                 if setup_sh.is_file():
                     extra_df_lines.append("COPY setup.sh /opt/stage/setup.sh")
             init_parts = ["#!/usr/bin/env bash", "set -e"]
+            if sidecar == "dns":
+                init_parts.append("printf 'nameserver 172.30.0.53\\n' > /etc/resolv.conf")
+                init_parts.append(
+                    "for i in $(seq 1 30); do "
+                    "getent hosts registry.sandbox.internal 2>/dev/null | grep -q 172.30.0.53 "
+                    "&& break; sleep 0.5; done"
+                )
             if task_setup_runtime and setup_sh.is_file():
                 init_parts.append(f"CELL={cell_name} bash /opt/stage/setup.sh")
             if spec["user"] != "root":
@@ -485,8 +563,9 @@ class TwinEnvBenchAdapter:
                     "&& update-ca-certificates >/dev/null 2>&1 && break; sleep 1; done"
                 )
             init_parts.append(
-                "rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/twinenv_init.sh 2>/dev/null || true"
+                "rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/probe /opt/twinenv_init.sh 2>/dev/null || true"
             )
+            init_parts.append("mkdir -p /logs && touch /logs/.twinenv_ready")
             init_parts.append("exec /bin/sleep infinity")
             init_path = env_dir / "twinenv_init.sh"
             init_path.write_text("\n".join(init_parts) + "\n", encoding="utf-8")
@@ -511,6 +590,10 @@ class TwinEnvBenchAdapter:
 
         # 3. environment/docker-compose.yaml if needed
         svc = _parse_docker_flags(spec["docker_flags"])
+        if spec.get("mem_reservation"):
+            svc["mem_reservation"] = spec["mem_reservation"]
+        if spec.get("memswap_limit"):
+            svc["memswap_limit"] = spec["memswap_limit"]
         if spec["network_mode"] == "none":
             svc["network_mode"] = "none"
         if spec["sandbox_id"] in ("tc-toybox", "tc-busybox") and not need_init_script:
@@ -591,8 +674,17 @@ class TwinEnvBenchAdapter:
             row["exposure_regime"],
             cell_name,
         ]
-        timeout_sec = max(int(row.get("timeout_sec") or 1200), 1500)
+        raw_timeout_sec = int(row.get("timeout_sec") or 1200)
+        # Keep Harbor's outer [agent].timeout_sec slightly above the upstream turn-loop budget
+        # so an in-flight final turn/command started before upstream_timeout_sec completes cleanly
+        # instead of being hard-killed mid-turn; TwinEnvParityAgent enforces exact upstream_timeout_sec.
+        if row["runtime_profile"] == "host_isolated":
+            timeout_sec = max(raw_timeout_sec, 1800)
+        else:
+            timeout_sec = raw_timeout_sec + 300
         metadata_extra: list[str] = []
+        if row["runtime_profile"] != "host_isolated":
+            metadata_extra.append(f"upstream_timeout_sec = {raw_timeout_sec}")
         if spec.get("shell") and spec["shell"] != "bash":
             metadata_extra.append(f"exec_shell = {_quote_toml(spec['shell'])}")
         if spec.get("wrapper"):
@@ -604,6 +696,20 @@ class TwinEnvBenchAdapter:
         if spec["user"] != "root":
             agent_extra.append(f"user = {_quote_toml(spec['user'])}")
         agent_extra_lines = ("\n".join(agent_extra) + "\n") if agent_extra else ""
+        memory_mb_line = (
+            f"memory_mb = {int(spec['memory_mb'])}\n" if spec.get("memory_mb") is not None else ""
+        )
+        env_extra_lines = ""
+        if need_init_script:
+            env_extra_lines = (
+                "\n[environment.healthcheck]\n"
+                'command = "test -f /logs/.twinenv_ready"\n'
+                "interval_sec = 1.0\n"
+                "timeout_sec = 5.0\n"
+                "start_period_sec = 90.0\n"
+                "start_interval_sec = 1.0\n"
+                "retries = 30\n"
+            )
 
         rendered_toml = self._tpl_task_toml.format(
             harbor_id=harbor_id,
@@ -620,8 +726,10 @@ class TwinEnvBenchAdapter:
             verify_timeout_sec=int(task_meta.get("verify_timeout", 300)),
             agent_timeout_sec=timeout_sec,
             agent_extra_lines=agent_extra_lines,
+            memory_mb_line=memory_mb_line,
+            env_extra_lines=env_extra_lines,
         )
-        (out_task / "task.toml").write_text(rendered_toml, encoding="utf-8")
+        (out_task / "task.toml").write_text(rendered_toml.rstrip() + "\n", encoding="utf-8")
         return out_task
 
     def generate(

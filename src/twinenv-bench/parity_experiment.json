@@ -1,13 +1,13 @@
 [
   {
     "adapter_name": "twinenv-bench",
-    "agent": "twinenv-parity-agent@1.0.0",
+    "agent": "twinenv-parity-agent@1.1.0",
     "model": "deepseek/deepseek-v4.1-flash",
-    "date": "2026-12-14",
+    "date": "2026-12-16",
     "adapted_benchmark_size": 186,
     "parity_benchmark_size": 62,
     "number_of_runs": 3,
-    "notes": "Matched 3-run parity on the deterministic --split parity subset (31 mechanisms x 1 task x 2 paired cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, all 4 runtime profiles, and both exposure regimes). Identical agent loop (TwinEnvParityAgent vs upstream run.py/envbench.py/suite_runner.py/host_runner.py), identical upstream model (DeepSeek-V4.1-Flash-1017 via zgc.apihy.com), identical pinned source commit (3f164fc), Harbor 0.26.0. Zero exceptions across all 186 Harbor trials (0/186) and zero invalids across all 186 Original trials (0/186). Oracle passes 62/62 (1.000, 0 exceptions) on the parity split and 186/186 (1.000, 0 exceptions) on the full split. Run-score ranges overlap on all three metrics (All-Cells, Target, Base).",
+    "notes": "Matched 3-run parity on the deterministic --split parity subset (31 mechanisms x 1 task x 2 paired cells = 62 Harbor tasks, 33.3% exact stratified sample across E1-E5, all 4 runtime profiles, and both exposure regimes). Profile-matched TwinEnvParityAgent@1.1.0 (exact supplement/agent_loop.py Prompt B + single bash tool + 6k truncation + unbounded wall-clock on host_isolated; suite_runner.py on variant_sandbox; envbench.py/host_runner.py with task upstream_timeout_sec on base_container/host_scheduled), identical upstream model (DeepSeek-V4.1-Flash-1017 via zgc.apihy.com), identical pinned source commit (3f164fc), Harbor 0.26.0. Includes full Harbor verifier stdout (verify_out) and agent summaries for all 186 trials. 0/186 invalids on Original; 185/186 zero-exception trials on Harbor (1 AgentTimeoutError in run_1 on e2-2-01-nocc-crcmod-verify-target whose verifier still ran and passed reward=1.0; outer [agent].timeout_sec subsequently given a +300s cushion above upstream_timeout_sec). Oracle passes 62/62 (1.000, 0 exceptions) on updated parity split (with [environment.healthcheck], /opt/probe removed, digest-pinned GHCR images, lim-overcommit omitting memory_mb + mem_reservation=4g, and dns-sandbox-resolver sidecar) and 186/186 (1.000, 0 exceptions) on full split. Run-score ranges overlap on all three metrics (All-Cells -1.08 pp, Target +1.08 pp, Base -3.23 pp with all 3 Base misses verified as model-side bugs in verify_out).",
     "original_parity_repo": "https://github.com/TraceLite-AI/TwinEnv-Bench/tree/3f164fc",
     "adapter_pr": [
       "https://github.com/harbor-framework/adapters/pull/158"
@@ -24,39 +24,39 @@
         "benchmark_name": "twinenv-bench",
         "metric": "all_cells_pass_at_1",
         "original": "82.26 ± 0.9312",
-        "harbor": "79.03 ± 1.8624",
+        "harbor": "81.18 ± 0.5376",
         "original_runs": [
           80.6452,
           82.2581,
           83.871
         ],
         "harbor_runs": [
-          79.0323,
-          75.8065,
-          82.2581
+          82.2581,
+          80.6452,
+          80.6452
         ]
       },
       {
         "benchmark_name": "twinenv-bench",
         "metric": "target_pass_at_1",
         "original": "64.52 ± 1.8624",
-        "harbor": "60.22 ± 2.8449",
+        "harbor": "65.59 ± 2.1505",
         "original_runs": [
           61.2903,
           64.5161,
           67.7419
         ],
         "harbor_runs": [
-          61.2903,
-          54.8387,
-          64.5161
+          67.7419,
+          67.7419,
+          61.2903
         ]
       },
       {
         "benchmark_name": "twinenv-bench",
         "metric": "base_pass_at_1",
         "original": "100.00 ± 0.0000",
-        "harbor": "97.85 ± 1.0753",
+        "harbor": "96.77 ± 1.8624",
         "original_runs": [
           100.0,
           100.0,
@@ -64,7 +64,7 @@
         ],
         "harbor_runs": [
           96.7742,
-          96.7742,
+          93.5484,
           100.0
         ]
       }
