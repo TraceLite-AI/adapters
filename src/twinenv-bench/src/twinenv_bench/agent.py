@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shlex
 import time
 import tomllib
@@ -155,6 +156,44 @@ def format_supplement_result(stdout: str, stderr: str, return_code: int) -> str:
     """Match supplement/agent_loop.py output formatting with labelled stderr."""
     out = stdout + (("\n[stderr]\n" + stderr) if stderr.strip() else "") + f"\n[exit code {return_code}]"
     return truncate_supplement_output(out)
+
+
+def build_supplement_command(command: str, token: str) -> str:
+    """Wrap a `host_isolated` command to preserve separate stderr across Harbor's merged exec stream.
+
+    Harbor's Docker backend merges container stderr into stdout (`stderr=STDOUT`). Capturing
+    stderr into a private temp file and echoing it after a per-call sentinel restores exact
+    upstream `stdout` + `[stderr]` separation without affecting exit codes.
+    """
+    qcmd = shlex.quote(command)
+    return (
+        f'__te_err=$(mktemp /tmp/.te_err.XXXXXX 2>/dev/null) || {{ bash -c {qcmd}; exit $?; }}; '
+        "trap 'rm -f \"$__te_err\"' EXIT; "
+        f'bash -c {qcmd} 2>"$__te_err"; '
+        '__te_rc=$?; '
+        f"printf '\\n{token}\\n'; "
+        'cat "$__te_err"; '
+        'exit $__te_rc'
+    )
+
+
+def parse_supplement_output(stdout: str, stderr: str, token: str) -> tuple[str, str]:
+    """Split stdout and stderr separated by `build_supplement_command`."""
+    sep = f"\n{token}\n"
+    if sep in stdout:
+        out_part, _, err_part = stdout.rpartition(sep)
+        return out_part, err_part
+    return stdout, stderr
+
+
+def build_suite_timeout_command(cmd: str, timeout_sec: int) -> str:
+    """Wrap a `variant_sandbox` command with in-container `timeout` so partial stdout survives timeouts."""
+    qcmd = shlex.quote(cmd)
+    return (
+        f"if command -v timeout >/dev/null 2>&1; then "
+        f"timeout -k 5 {timeout_sec} bash -c {qcmd}; "
+        f"else bash -c {qcmd}; fi"
+    )
 
 
 def strip_provider_prefix(model_name: str) -> str:
@@ -519,15 +558,18 @@ class TwinEnvParityAgent(BaseAgent):
                         if fn_name != "bash" or not isinstance(cmd_raw, str) or not cmd_raw:
                             out = "[invalid arguments: need JSON with a `command` string]"
                         else:
+                            stderr_token = f"__TWINENV_STDERR_{secrets.token_hex(8)}__"
+                            wrapped_supp = build_supplement_command(cmd_raw, stderr_token)
                             try:
                                 res = await environment.exec(
-                                    command=cmd_raw,
+                                    command=wrapped_supp,
                                     cwd="/workspace",
                                     timeout_sec=120,
                                 )
-                                out = format_supplement_result(
-                                    res.stdout or "", res.stderr or "", res.return_code
+                                s_out, s_err = parse_supplement_output(
+                                    res.stdout or "", res.stderr or "", stderr_token
                                 )
+                                out = format_supplement_result(s_out, s_err, res.return_code)
                             except (asyncio.TimeoutError, TimeoutError):
                                 out = "[command timed out after 120s]"
                             except RuntimeError as exc:
@@ -547,14 +589,33 @@ class TwinEnvParityAgent(BaseAgent):
                             exec_shell=exec_shell,
                             exec_wrapper=exec_wrapper,
                         )
+                        exec_cmd = (
+                            build_suite_timeout_command(cmd, timeout) if is_suite else cmd
+                        )
+                        outer_timeout = timeout + 15 if is_suite else timeout
+                        t_cmd = time.monotonic()
                         try:
                             res = await environment.exec(
-                                command=cmd,
+                                command=exec_cmd,
                                 cwd="/workspace",
-                                timeout_sec=timeout,
+                                timeout_sec=outer_timeout,
                             )
+                            elapsed = time.monotonic() - t_cmd
                             combined = (res.stdout or "") + (res.stderr or "")
-                            out = truncate_output(combined) + f"\n[exit code: {res.return_code}]"
+                            if (
+                                is_suite
+                                and res.return_code in (124, 137)
+                                and elapsed >= max(0.5, timeout - 0.5)
+                            ):
+                                out = (
+                                    truncate_output(combined)
+                                    + f"\n[command timed out after {timeout}s]"
+                                )
+                            else:
+                                out = (
+                                    truncate_output(combined)
+                                    + f"\n[exit code: {res.return_code}]"
+                                )
                         except (asyncio.TimeoutError, TimeoutError):
                             out = (
                                 f"[command timed out after {timeout}s]"

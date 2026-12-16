@@ -269,8 +269,8 @@ def select_parity_task_ids(rows: list[dict[str, Any]]) -> list[str]:
     """Select the deterministic balanced-1 parity subset: 1 task per mechanism (31 tasks, 62 cells).
 
     Chooses the alphabetically first `task_id` in each of the 31 `canonical_dimension`
-    groups, yielding exact 1/3 coverage across all 5 environment layers (E1-E5), both
-    exposure regimes (exposed and latent), and all 4 runtime profiles.
+    groups, yielding exact 1/3 coverage across all 31 mechanisms and 5 environment layers
+    (E1-E5), with all four runtime profiles and both exposure regimes represented.
     """
     by_mech: dict[str, list[str]] = {}
     for row in rows:

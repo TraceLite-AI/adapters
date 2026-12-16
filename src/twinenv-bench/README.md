@@ -109,7 +109,7 @@ Supported CLI flags: `--output-dir` (required), `--source-dir`, `--source-commit
 
 ## Comparison with Original Benchmark (Parity)
 
-Matched parity was evaluated on the stratified `--split parity` subset (**31 canonical tasks × 2 paired cells = 62 Harbor tasks**, exact 1/3 coverage across all 31 mechanisms, 5 layers, 4 runtime profiles, and both exposure regimes) using the **identical agent loop** (`TwinEnvParityAgent` on Harbor vs upstream `run.py` on Original) and **identical model and endpoint** (`deepseek-v4.1-flash` / `DeepSeek-V4.1-Flash-1017`, `K = 3` runs per side). Scores are reported as **mean ± sample SEM**.
+Matched parity was evaluated on the stratified `--split parity` subset (**31 canonical tasks × 2 paired cells = 62 Harbor tasks**, exact 1/3 coverage across all 31 mechanisms and 5 layers, with all four runtime profiles and both exposure regimes represented) using the **identical agent loop** (`TwinEnvParityAgent` on Harbor vs upstream `run.py` on Original) and **identical model and endpoint** (`deepseek-v4.1-flash` / `DeepSeek-V4.1-Flash-1017`, `K = 3` runs per side). Scores are reported as **mean ± sample SEM**.
 
 | Agent | Model | Metric | Number of Runs | Dataset Size | Original Performance | Harbor Performance |
 |-------|-------|--------|----------------|--------------|----------------------|--------------------|
@@ -131,21 +131,40 @@ Raw per-run arrays (`0/186` invalids on Original, `185/186` zero-exception trial
 ### Reproduction Commands
 
 ```bash
-# 1. Original TwinEnv-Bench (run.py) on the 31 parity tasks (62 cells x 3 repeats)
-git clone https://github.com/TraceLite-AI/TwinEnv-Bench.git && cd TwinEnv-Bench && git checkout 3f164fc
-python3 fetch_tasks.py --data data && bash pull_images.sh
+# 1. Prepare upstream TwinEnv-Bench at pinned commit and generate the 62-cell parity split
+git clone https://github.com/TraceLite-AI/TwinEnv-Bench.git /tmp/TwinEnv-Bench
+git -C /tmp/TwinEnv-Bench checkout 3f164fc
+(cd /tmp/TwinEnv-Bench && python3 fetch_tasks.py --data data && bash pull_images.sh)
+
+cd src/twinenv-bench
+uv run twinenv-bench --source-dir /tmp/TwinEnv-Bench --split parity \
+  --output-dir /tmp/twinenv_parity --overwrite
+
+# Extract the exact 31 deterministic parity task IDs (alphabetically first task_id per mechanism)
+PARITY_IDS=($(PYTHONPATH=src python3 -c '
+import json, pathlib
+from twinenv_bench.adapter import select_parity_task_ids
+rows = [json.loads(l) for l in pathlib.Path("/tmp/TwinEnv-Bench/data/tasks.jsonl").read_text().splitlines() if l.strip()]
+print(" ".join(select_parity_task_ids(rows)))
+'))
+
 export LLMGATEWAY_API_URL="https://zgc.apihy.com/v1"
 export LLMGATEWAY_API_KEY="<your-key>"
-python3 run.py --task <31-parity-task-ids> --cells base,target --mode agent \
-  --model deepseek-v4.1-flash --repeats 3 --jobs 6 --out results/orig_parity
 
-# 2. Harbor Adapter (TwinEnvParityAgent) on the exact same 62 cells x 3 repeats
-cd src/twinenv-bench
-uv run twinenv-bench --source-dir /path/to/TwinEnv-Bench --split parity --output-dir /tmp/twinenv_parity --overwrite
-for r in 1 2 3; do
+# 2. Paired run order: run Repeat 1 on both sides first and verify before scaling to Repeats 2-3
+(cd /tmp/TwinEnv-Bench && python3 run.py --task "${PARITY_IDS[@]}" --cells base,target \
+  --mode agent --model deepseek-v4.1-flash --repeats 1 --jobs 6 --out results/orig_parity_r1)
+PYTHONPATH=src harbor run -p /tmp/twinenv_parity \
+  -a twinenv_bench.agent:TwinEnvParityAgent \
+  -m deepseek/deepseek-v4.1-flash -n 6 -o results/harbor_parity_r1
+
+# 3. Once Repeat 1 parity is confirmed, scale symmetrically to Repeats 2 and 3
+for r in 2 3; do
+  (cd /tmp/TwinEnv-Bench && python3 run.py --task "${PARITY_IDS[@]}" --cells base,target \
+    --mode agent --model deepseek-v4.1-flash --repeats 1 --jobs 6 --out "results/orig_parity_r${r}")
   PYTHONPATH=src harbor run -p /tmp/twinenv_parity \
     -a twinenv_bench.agent:TwinEnvParityAgent \
-    -m deepseek/deepseek-v4.1-flash -n 6 -o results/harbor_parity_r${r}
+    -m deepseek/deepseek-v4.1-flash -n 6 -o "results/harbor_parity_r${r}"
 done
 ```
 
@@ -161,8 +180,9 @@ In addition to matched custom-agent parity, we validated generalization with sta
 - **Prebuilt GHCR image pinning & tag naming**: All 7 base/sidecar image references in `PREBUILT_IMAGES` are pinned by immutable `@sha256:...` digest (`ghcr.io/tracelite-ai/twinenv-v2:*-v2.0@sha256:...`). The tag name retains its publication suffix (`-v2.0`) for backward compatibility with already-published container digests; all benchmark documentation and releases are unified under **TwinEnv-Bench v1.0**.
 - **Anti-leakage (`/opt/probe` removal) & startup healthcheck**: All generated Dockerfiles and `twinenv_init.sh` scripts unconditionally run `rm -rf /opt/probe`, verified across all `39/39` `variant_sandbox` target containers alongside all `25/25` upstream `variants.py` `check` assertions. Cells using `twinenv_init.sh` emit `[environment.healthcheck]` checking `/logs/.twinenv_ready` (works under both writable and `read_only: true` rootfs) so setup completes before the agent starts.
 - **Task timeouts**: `[metadata].upstream_timeout_sec` preserves exact upstream budgets (`1200s` for 83 tasks, `1500s` for `E4.3-02`/`E4.3-04`, omitted/unbounded for the 8 `host_isolated` tasks matching `supplement/agent_loop.py`), while outer Harbor `[agent].timeout_sec` adds a `+300s` grace cushion (`1500s` / `1800s`) so an in-flight final turn started before the upstream budget finishes cleanly.
-- **Infrastructure error handling in `test.sh`**: Normal deterministic assertion failures from `verify.sh` exit with code `1` or `2` (and emit `FAIL: ...`) and are scored `0`. Staging failures, signal/OOM kills (`rc >= 126`), or unexpected non-assertion crashes omit `/logs/verifier/reward.txt` and exit non-zero so Harbor surfaces a verifier exception rather than misclassifying infrastructure failures as `0`.
+- **Infrastructure error handling in `test.sh`**: Every upstream `verify.sh` emits a column-0 `FAIL:` verdict on wrong submissions (`reward=0`). Staging failures, signal/OOM kills (`rc >= 126`), any non-zero exit without a column-0 `FAIL:` line (including unhandled Python exceptions `rc=1` and Bash syntax errors `rc=2`), and upstream judge/fixture setup errors (e.g., `FAIL: could not create judge batch`, `FAIL: judge data`, `FAIL: (verifier) ...`, `FAIL: device: ... did not start`) all omit `/logs/verifier/reward.txt` and exit non-zero so Harbor surfaces a verifier exception rather than scoring `0`.
 - **`umask` isolation**: For `umask` shift cells (`E3.2-12-umask-nested-publish`, `NV41-umask-shared-ledger-append`), the Dockerfile sets `ENV BASH_ENV="/etc/twinenv_bashrc"` so non-interactive agent `bash -c` invocations inherit the target cell `umask`, while `test.sh` runs `unset BASH_ENV; umask 022` before launching `verify.sh` to match upstream `host_runner.py` (`cell_settings=False`).
+- **`TwinEnvParityAgent` stderr separation & timeout partial output**: Because Harbor's Docker backend merges container stderr into stdout (`stderr=STDOUT`) and discards partial stdout on `exec` timeouts, `TwinEnvParityAgent` captures stderr to a per-call temp file separated by a random sentinel on `host_isolated` cells (preserving `[stderr]` formatting verbatim) and runs `variant_sandbox` commands under in-container `timeout -k 5 <timeout>` inside a `+15s` outer exec cushion so partial stdout survives timeouts (matching upstream `suite_runner.py`).
 - **Command-wrapper cells (`tty-pty`, `env-minimal`, `net-allowlist`, `sh-mksh`)**: `adapter.py` applies the cell's upstream command wrapper inside `tests/test.sh` and records `exec_shell`/`exec_wrapper` in host-side `task.toml` `[metadata]` so `TwinEnvParityAgent` executes agent commands with exact upstream wrapper parity (`script -qec`, `env -i`, `setpriv --inh-caps=-net_admin`, `mksh`) without exposing hints inside the container. Note that generic non-PTY Harbor agents running `docker exec` directly will not receive the `script -qec` PTY wrapper during agent turns (whereas PTY-based agents such as `terminus-2` allocate a `tmux` PTY across all cells).
 - **Cgroup memory overcommit (`lim-overcommit`) & custom DNS (`dns-sandbox-resolver`)**: For `E4.5-01` and `E4.5-02` (`lim-overcommit`), `adapter.py` honors upstream `docker_replace` by omitting `memory_mb` in `task.toml` and emitting `mem_reservation: "4g"` in `docker-compose.yaml` so `/sys/fs/cgroup/memory.max` reads `max` (matching upstream `--memory-reservation 4g` with no hard limit; verified Oracle PASS + Naive FAIL). For `E4.2-02` and `E4.2-03` (`dns-sandbox-resolver`), `adapter.py` runs a `tlsbx-resolver` sidecar with `dnsmasq` bound to `172.30.0.53` on the shared pod loopback (`network_mode: "service:tlsbx-resolver"`), resolving `*.sandbox.internal` to `172.30.0.53` and forwarding external lookups to `8.8.8.8` with zero subnet collision under concurrent Harbor runs (`-n 8`).
 - **Fixture tracking in `harbor-datasets`**: Because `harbor-datasets` root `.gitignore` ignores `*.env`, `*.bin`, `*.zip`, `*.tar`, `*.tar.gz`, `*.log`, and `**/dist/**`, `datasets/twinenv-bench/.gitignore` includes scoped negations so all task workspace/judge/setup fixtures remain tracked.

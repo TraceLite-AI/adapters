@@ -154,6 +154,20 @@ def test_test_sh_distinguishes_assertion_fail_from_infra_error(tmp_path: Path) -
     rc, rw = run_case("#!/usr/bin/env bash\necho 'segfault'\nexit 42\n")
     assert rc == 42 and rw is None
 
+    # 6. Python unhandled exception (rc=1 without column-0 FAIL:) -> non-zero exit, NO reward.txt
+    rc, rw = run_case("#!/usr/bin/env bash\npython3 -c 'raise RuntimeError(\"FAIL: inside traceback\")'\n")
+    assert rc == 1 and rw is None
+
+    # 7. Bash syntax error (rc=2 without column-0 FAIL:) -> non-zero exit, NO reward.txt
+    rc, rw = run_case("#!/usr/bin/env bash\nif then\n")
+    assert rc == 2 and rw is None
+
+    # 8. Upstream judge/fixture setup failure even when printing FAIL: -> non-zero exit, NO reward.txt
+    rc, rw = run_case("#!/usr/bin/env bash\necho 'FAIL: could not create judge batch'\nexit 1\n")
+    assert rc == 1 and rw is None
+    rc, rw = run_case("#!/usr/bin/env bash\necho 'FAIL: judge data'\nexit 1\n")
+    assert rc == 1 and rw is None
+
 
 def test_parity_agent_helpers() -> None:
     assert strip_provider_prefix("deepseek/deepseek-v4.1-flash") == "deepseek-v4.1-flash"
@@ -322,3 +336,180 @@ def test_profile_protocol_selection_and_supplement_formatting() -> None:
     assert "...[output truncated]..." in tr
     assert tr.startswith("X" * 3000) and tr.endswith("Y" * 2500)
 
+
+def test_supplement_and_suite_through_merged_environment_exec(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end test through a Harbor-0.26-like merged-stream environment.exec stand-in."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from twinenv_bench.agent import TwinEnvParityAgent
+
+    class MergedExecEnv:
+        def __init__(self, env_dir: Path, work_dir: Path) -> None:
+            self.environment_dir = env_dir
+            self._work_dir = work_dir
+
+        async def exec(
+            self,
+            command: str,
+            cwd: str | None = None,
+            timeout_sec: int | None = None,
+            **_: object,
+        ) -> SimpleNamespace:
+            proc = await asyncio.create_subprocess_exec(
+                "bash",
+                "-c",
+                command,
+                cwd=str(self._work_dir),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
+            return SimpleNamespace(
+                stdout=raw.decode("utf-8", errors="replace"),
+                stderr=None,
+                return_code=proc.returncode or 0,
+            )
+
+    monkeypatch.setenv("LLMGATEWAY_API_KEY", "test-key")
+    monkeypatch.setenv("LLMGATEWAY_API_URL", "http://127.0.0.1:1/v1")
+
+    # Case A: host_isolated preserves separate [stderr] even when environment.exec merges stderr into stdout
+    hi_task = tmp_path / "hi_task"
+    (hi_task / "environment").mkdir(parents=True)
+    (hi_task / "work").mkdir()
+    (hi_task / "logs").mkdir()
+    (hi_task / "task.toml").write_text('[metadata]\nruntime_profile = "host_isolated"\n', encoding="utf-8")
+
+    hi_agent = TwinEnvParityAgent(logs_dir=hi_task / "logs", model_name="deepseek/deepseek-v4.1-flash")
+    hi_seen_tool_outputs: list[str] = []
+    hi_calls = 0
+
+    def fake_hi_call(self, *, messages, **_kw):
+        nonlocal hi_calls
+        hi_calls += 1
+        if hi_calls == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": json.dumps({"command": "printf hello; printf warn >&2"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {},
+            }
+        hi_seen_tool_outputs.append(messages[-1]["content"])
+        return {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(TwinEnvParityAgent, "_call_chat_completions", fake_hi_call)
+    ctx_hi = SimpleNamespace(n_input_tokens=0, n_output_tokens=0, cost_usd=None)
+    asyncio.run(hi_agent.run("test", MergedExecEnv(hi_task / "environment", hi_task / "work"), ctx_hi))
+    assert hi_seen_tool_outputs == ["hello\n[stderr]\nwarn\n[exit code 0]"]
+
+    # Case B: variant_sandbox keeps partial stdout on timeout and does not misclassify an early exit 124
+    vs_task = tmp_path / "vs_task"
+    (vs_task / "environment").mkdir(parents=True)
+    (vs_task / "work").mkdir()
+    (vs_task / "logs").mkdir()
+    (vs_task / "task.toml").write_text('[metadata]\nruntime_profile = "variant_sandbox"\n', encoding="utf-8")
+
+    vs_agent = TwinEnvParityAgent(logs_dir=vs_task / "logs", model_name="deepseek/deepseek-v4.1-flash")
+    vs_seen_tool_outputs: list[str] = []
+    vs_calls = 0
+
+    def fake_vs_call(self, *, messages, **_kw):
+        nonlocal vs_calls
+        vs_calls += 1
+        if vs_calls == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_to",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": json.dumps({"command": "printf hello; sleep 10", "timeout": 1}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {},
+            }
+        vs_seen_tool_outputs.append(messages[-1]["content"])
+        if vs_calls == 2:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_124",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": json.dumps({"command": "echo early; exit 124", "timeout": 5}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {},
+            }
+        return {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_fin",
+                                "type": "function",
+                                "function": {"name": "finish", "arguments": json.dumps({"summary": "done"})},
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(TwinEnvParityAgent, "_call_chat_completions", fake_vs_call)
+    ctx_vs = SimpleNamespace(n_input_tokens=0, n_output_tokens=0, cost_usd=None)
+    asyncio.run(vs_agent.run("test", MergedExecEnv(vs_task / "environment", vs_task / "work"), ctx_vs))
+    assert vs_seen_tool_outputs[0] == "hello\n[command timed out after 1s]"
+    assert vs_seen_tool_outputs[1] == "early\n\n[exit code: 124]"
