@@ -545,10 +545,14 @@ class TwinEnvBenchAdapter:
             init_parts = ["#!/usr/bin/env bash", "set -e"]
             if sidecar == "dns":
                 init_parts.append("printf 'nameserver 172.30.0.53\\n' > /etc/resolv.conf")
+                init_parts.append("_dns_ready=0")
                 init_parts.append(
                     "for i in $(seq 1 30); do "
                     "getent hosts registry.sandbox.internal 2>/dev/null | grep -q 172.30.0.53 "
-                    "&& break; sleep 0.5; done"
+                    "&& { _dns_ready=1; break; }; sleep 0.5; done"
+                )
+                init_parts.append(
+                    '[ "$_dns_ready" -eq 1 ] || { echo "ERROR: dns-sandbox-resolver did not become ready" >&2; exit 1; }'
                 )
             if task_setup_runtime and setup_sh.is_file():
                 init_parts.append(f"CELL={cell_name} bash /opt/stage/setup.sh")
@@ -557,10 +561,15 @@ class TwinEnvBenchAdapter:
             if variant_setup_runtime and variant_setup:
                 init_parts.append(variant_setup)
             if sidecar == "mitm":
+                init_parts.append("_mitm_ca_ready=0")
                 init_parts.append(
                     "for i in $(seq 1 60); do [ -f /mitm_ca/tlsbx-mitm.crt ] "
                     "&& cp /mitm_ca/tlsbx-mitm.crt /usr/local/share/ca-certificates/tlsbx-mitm.crt "
-                    "&& update-ca-certificates >/dev/null 2>&1 && break; sleep 1; done"
+                    "&& update-ca-certificates >/dev/null 2>&1 "
+                    "&& { _mitm_ca_ready=1; break; }; sleep 1; done"
+                )
+                init_parts.append(
+                    '[ "$_mitm_ca_ready" -eq 1 ] || { echo "ERROR: mitm proxy CA did not become ready" >&2; exit 1; }'
                 )
             init_parts.append(
                 "rm -rf /opt/stage/* /opt/stage/.[!.]* /opt/probe /opt/twinenv_init.sh 2>/dev/null || true"

@@ -513,3 +513,111 @@ def test_supplement_and_suite_through_merged_environment_exec(tmp_path: Path, mo
     asyncio.run(vs_agent.run("test", MergedExecEnv(vs_task / "environment", vs_task / "work"), ctx_vs))
     assert vs_seen_tool_outputs[0] == "hello\n[command timed out after 1s]"
     assert vs_seen_tool_outputs[1] == "early\n\n[exit code: 124]"
+
+
+def test_sidecar_startup_loops_fail_closed_without_ready_marker(tmp_path: Path) -> None:
+    """Negative & positive startup tests: exhausted DNS/MITM retry loops must exit non-zero and omit .twinenv_ready."""
+    import os
+
+    src = _make_synthetic_twinenv_repo(tmp_path)
+    # Create minimal variants.py defining dns-sandbox-resolver and net-mitm
+    vpy = src / "runtime" / "new" / "sandbox" / "variants.py"
+    vpy.parent.mkdir(parents=True)
+    vpy.write_text(
+        """
+BASE = {"id": "base", "image": "base", "env": {}, "docker_flags": [], "user": "root"}
+VARIANTS = [
+    {"id": "dns-sandbox-resolver", "image": "base", "env": {}, "docker_flags": [], "user": "root"},
+    {"id": "net-http-readonly", "image": "base", "env": {}, "docker_flags": [], "user": "root", "mitm": True},
+]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Wire two synthetic variant_sandbox tasks: one dns-sandbox-resolver, one net-mitm
+    tasks_dir = src / "data" / "tasks"
+    rows = []
+    for tid, vid in [("E4.2-02-dns-neg", "dns-sandbox-resolver"), ("E4.2-10-mitm-neg", "net-http-readonly")]:
+        td = tasks_dir / tid
+        (td / "workspace").mkdir(parents=True)
+        (td / "solution").mkdir(parents=True)
+        (td / "solution" / "ref.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (td / "verify.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        cells = {"base": {"sandbox": "base"}, "target": {"sandbox": vid}}
+        (td / "task.json").write_text(json.dumps({"id": tid, "cells": cells}), encoding="utf-8")
+        rows.append(
+            {
+                "task_id": tid,
+                "prompt": f"Solve {tid}.",
+                "canonical_layer": "E4",
+                "canonical_group": "E4.2",
+                "canonical_dimension": "E4.2.net",
+                "exposure_regime": "deployment_latent",
+                "runtime_profile": "variant_sandbox",
+                "timeout_sec": 600,
+                "cells_json": json.dumps(cells),
+            }
+        )
+    (src / "data" / "tasks.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "gen"
+    TwinEnvBenchAdapter(out_dir, source_dir=src, split="full").generate(cells=["target"], overwrite=True)
+
+    def run_init(init_script: Path, *, ok_dep: bool, kind: str) -> tuple[int, bool, str]:
+        run_dir = tmp_path / f"run_{kind}_{'ok' if ok_dep else 'fail'}"
+        logs_dir = run_dir / "logs"
+        bin_dir = run_dir / "bin"
+        ca_dir = run_dir / "mitm_ca"
+        ca_dst_dir = run_dir / "ca_dst"
+        for d in (logs_dir, bin_dir, ca_dir, ca_dst_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        resolv = run_dir / "resolv.conf"
+        if kind == "mitm" and ok_dep:
+            (ca_dir / "tlsbx-mitm.crt").write_text("DUMMY-CA\n", encoding="utf-8")
+
+        # Stub sleep (no-op), getent, and update-ca-certificates
+        (bin_dir / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (bin_dir / "sleep").chmod(0o755)
+        getent_body = (
+            "#!/usr/bin/env bash\necho '172.30.0.53 registry.sandbox.internal'\nexit 0\n"
+            if ok_dep
+            else "#!/usr/bin/env bash\nexit 1\n"
+        )
+        (bin_dir / "getent").write_text(getent_body, encoding="utf-8")
+        (bin_dir / "getent").chmod(0o755)
+        (bin_dir / "update-ca-certificates").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (bin_dir / "update-ca-certificates").chmod(0o755)
+
+        rewritten = (
+            init_script.read_text(encoding="utf-8")
+            .replace("/etc/resolv.conf", str(resolv))
+            .replace("/mitm_ca/tlsbx-mitm.crt", str(ca_dir / "tlsbx-mitm.crt"))
+            .replace("/usr/local/share/ca-certificates/tlsbx-mitm.crt", str(ca_dst_dir / "tlsbx-mitm.crt"))
+            .replace("/logs", str(logs_dir))
+            .replace("/opt/stage", str(run_dir / "stage"))
+            .replace("/opt/probe", str(run_dir / "probe"))
+            .replace("/opt/twinenv_init.sh", str(run_dir / "nonexistent_init"))
+            .replace("exec /bin/sleep infinity", "exit 0")
+        )
+        script_path = run_dir / "twinenv_init_test.sh"
+        script_path.write_text(rewritten, encoding="utf-8")
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env, check=False)
+        return proc.returncode, (logs_dir / ".twinenv_ready").exists(), proc.stderr
+
+    dns_init = out_dir / "e4-2-02-dns-neg-target" / "environment" / "twinenv_init.sh"
+    mitm_init = out_dir / "e4-2-10-mitm-neg-target" / "environment" / "twinenv_init.sh"
+
+    # Negative controls: unavailable DNS / missing MITM CA must fail non-zero and leave .twinenv_ready absent
+    rc, ready, err = run_init(dns_init, ok_dep=False, kind="dns")
+    assert rc != 0 and not ready and "dns-sandbox-resolver" in err
+    rc, ready, err = run_init(mitm_init, ok_dep=False, kind="mitm")
+    assert rc != 0 and not ready and "mitm proxy CA" in err
+
+    # Positive controls: available dependencies succeed and create .twinenv_ready
+    rc, ready, _ = run_init(dns_init, ok_dep=True, kind="dns")
+    assert rc == 0 and ready
+    rc, ready, _ = run_init(mitm_init, ok_dep=True, kind="mitm")
+    assert rc == 0 and ready
